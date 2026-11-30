@@ -102,6 +102,7 @@ class Command(BaseCommand):
         started = time.monotonic()
 
         admin = self._connect(source)
+        self._drop_stale(admin, source)
         try:
             admin.execute(f'CREATE DATABASE "{temp_db}"')
         except psycopg.Error as e:
@@ -119,8 +120,7 @@ class Command(BaseCommand):
             if opts["keep_temp"]:
                 self.say(f"Временная база оставлена: {temp_db}")
             else:
-                admin.execute(f'DROP DATABASE IF EXISTS "{temp_db}" WITH (FORCE)')
-                self.say("Временная база удалена")
+                self._drop(admin, temp_db)
             admin.close()
 
         if ok:
@@ -136,6 +136,35 @@ class Command(BaseCommand):
                 f"Восстановление: {restore}\n"
                 "Пароли в копии непригодны: manage.py createsuperuser, вход через /accounts/django-login/"
             )
+
+    def _drop(self, admin, name, attempts=6):
+        """
+        Без WITH (FORCE): он завершает и чужие процессы (autovacuum суперпользователя на только что
+        переписанной базе), а у владельца приложения на это нет прав. Обычный DROP сам снимает autovacuum.
+        Ошибка удаления не должна скрывать настоящую ошибку команды — только сообщаем.
+        """
+        for attempt in range(1, attempts + 1):
+            try:
+                admin.execute(f'DROP DATABASE IF EXISTS "{name}"')
+                self.say(f"Временная база удалена: {name}")
+                return True
+            except psycopg.Error as e:
+                if attempt == attempts:
+                    self.stderr.write(
+                        f"Не удалось удалить временную базу {name}: {e}\n"
+                        f"Удалите вручную: sudo -u postgres psql -c 'DROP DATABASE \"{name}\";'"
+                    )
+                    return False
+                time.sleep(5)  # ждём, пока отпустят подключения (pg_dump, autovacuum)
+
+    def _drop_stale(self, admin, source):
+        """Временные базы, оставшиеся от прошлых прерванных запусков."""
+        rows = admin.execute(
+            "SELECT datname FROM pg_database WHERE datname LIKE %s", [source.replace("_", "\\_") + "\\_anon\\_%"]
+        ).fetchall()
+        for (name,) in rows:
+            self.say(f"Осталась от прошлого запуска: {name}")
+            self._drop(admin, name, attempts=2)
 
     def _copy(self, source, temp_db):
         self.say(f"Копирую {source} во временную базу (pg_dump | pg_restore)…")

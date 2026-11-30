@@ -128,6 +128,7 @@ SPEC: Dict[str, Dict[str, str]] = {
     "inventory_rebootscenario": {
         "start_path": "keep",
         "actions": STRIP_VALUES_JSON,
+        "identify_actions": STRIP_VALUES_JSON,
         "default_username": "wipe",
         "default_password_enc": "wipe",
         "comment": "wipe",
@@ -503,6 +504,14 @@ BEGIN
       'gi') LOOP
     tok := ms[1];
     IF NOT tok = ANY(orig) THEN orig := orig || tok; repl := repl || (anon.m('host', anon.low(tok)) || '.example.invalid'); END IF;
+  END LOOP;
+  -- логины пользователей как отдельные слова: «Сканирование сети, вручную (sosninao): …»
+  FOR ms IN SELECT regexp_matches(t, '(?:^|[^A-Za-z0-9._@-])([A-Za-z0-9][A-Za-z0-9._-]{2,})(?![A-Za-z0-9._@-])', 'g') LOOP
+    tok := ms[1];
+    IF NOT tok = ANY(orig) THEN
+      SELECT dst INTO d FROM anon.map WHERE kind = 'user' AND key IN (tok, lower(tok)) LIMIT 1;
+      IF d IS NOT NULL THEN orig := orig || tok; repl := repl || d; END IF;
+    END IF;
   END LOOP;
   -- серийники бывают набраны кириллицей («В107440738240158»)
   FOR ms IN SELECT regexp_matches(t, '([A-Za-zА-Яа-яЁё0-9][A-Za-zА-Яа-яЁё0-9-]{4,})', 'g') LOOP
