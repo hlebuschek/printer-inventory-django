@@ -25,7 +25,8 @@ DANGER_HARD = re.compile(
     r"factory|initiali[sz]|default settings|\bformat\b|\bdelete\b|инициализ|заводск|удал|форматир", re.I
 )
 DANGER_SOFT = re.compile(r"\breset\b|сброс|\bclear\b|очист", re.I)
-SAFE_RESTART = re.compile(r"restart|reboot|перезагр|перезапуск", re.I)
+# «Перезапуск», «Перезапустить устройство» (Kyocera), «Перезагрузка», Restart/Reboot
+SAFE_RESTART = re.compile(r"restart|reboot|перезагр|перезапус|рестарт", re.I)
 
 
 def danger_level(text: str) -> str:

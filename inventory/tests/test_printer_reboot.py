@@ -594,6 +594,11 @@ class LiveRecorderRulesTests(TestCase):
             self.assertTrue(is_dangerous(text), text)
         from inventory.services_reboot_live import danger_level
 
+        self.assertEqual(danger_level("Инициализировать"), "hard")  # Kyocera: сброс настроек
+        self.assertEqual(danger_level("Перезапустить устройство"), "")
+        from inventory.services_reboot_live import SAFE_RESTART
+
+        self.assertTrue(SAFE_RESTART.search("Перезапустить устройство"))  # в режиме «Клик» не нажмётся
         self.assertEqual(danger_level("Сброс"), "soft")  # вкладка Kyocera с перезапуском — с подтверждением
         self.assertEqual(danger_level("Initialize (Factory Reset)"), "hard")
         self.assertEqual(danger_level("Восстановить заводские настройки"), "hard")
