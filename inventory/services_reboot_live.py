@@ -8,6 +8,7 @@
 на живом аппарате -> шаг сценария. Режим «перезагрузка» шаг только записывает, не нажимая.
 """
 
+import atexit
 import logging
 import re
 import threading
@@ -132,15 +133,20 @@ class LiveSession:
         self.last_used = time.monotonic()
 
     def close(self):
-        try:
-            self.driver.quit()
-        except Exception:
-            pass
+        from .selenium_guard import quit_driver
+
+        quit_driver(self.driver)
 
 
 def _reaper():
+    from .selenium_guard import kill_orphans
+
     while True:
         time.sleep(30)
+        try:
+            kill_orphans()
+        except Exception as e:
+            logger.warning(f"printer_reboot live: уборка сирот: {e}")
         now = time.monotonic()
         with _GUARD:
             stale = [s for s in _SESSIONS.values() if now - s.last_used > LIVE_TTL]
@@ -151,10 +157,20 @@ def _reaper():
             s.close()
 
 
+def close_all():
+    """При штатном завершении процесса веб-сервера — закрыть браузеры всех записей."""
+    with _GUARD:
+        sessions = list(_SESSIONS.values())
+        _SESSIONS.clear()
+    for s in sessions:
+        s.close()
+
+
 def _ensure_reaper():
     global _reaper_started
     with _GUARD:
         if not _reaper_started:
+            atexit.register(close_all)
             threading.Thread(target=_reaper, name="reboot-live-reaper", daemon=True).start()
             _reaper_started = True
 
@@ -180,12 +196,16 @@ def start(user_id, printer, data: Dict, username: str, password: str, chain: str
     with _GUARD:
         if len(_SESSIONS) >= LIVE_MAX:
             raise ValueError(f"уже идут {LIVE_MAX} записи у других пользователей — попробуйте позже")
+    from .selenium_guard import kill_orphans, quit_driver, track
+
+    kill_orphans()
     driver = (driver_factory or create_selenium_driver)()
+    track(driver)
     try:
         driver.get(start_url)
         _wait_ready(driver)
     except Exception:
-        driver.quit()
+        quit_driver(driver)
         raise
     sess = LiveSession(user_id, printer, driver, base_url, username, password, chain)
     with _GUARD:

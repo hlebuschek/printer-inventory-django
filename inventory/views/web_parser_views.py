@@ -287,7 +287,9 @@ def fetch_page(request):
 
     finally:
         if driver:
-            driver.quit()
+            from ..selenium_guard import quit_driver
+
+            quit_driver(driver)
 
 
 @login_required
@@ -608,7 +610,9 @@ def execute_action(request):
 
     finally:
         if driver:
-            driver.quit()
+            from ..selenium_guard import quit_driver
+
+            quit_driver(driver)
 
 
 @login_required

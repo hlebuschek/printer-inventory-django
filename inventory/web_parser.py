@@ -168,8 +168,12 @@ def create_selenium_driver():
         else:
             raise FileNotFoundError(f"Edge binary not found: {edge_binary}")
 
+        from .selenium_guard import kill_orphans, track
+
+        kill_orphans()  # браузеры, оставшиеся от убитых процессов (деплой, kill воркера)
         service = Service(executable_path=driver_path)
         driver = webdriver.Edge(service=service, options=edge_options)
+        track(driver)
         driver.set_page_load_timeout(30)
 
         logger.info("✓ Edge WebDriver created successfully (headless mode)")
@@ -558,7 +562,9 @@ def execute_web_parsing(printer, rules: list, trace: Optional[list] = None) -> T
 
     finally:
         if driver:
-            driver.quit()
+            from .selenium_guard import quit_driver
+
+            quit_driver(driver)
 
     if not results:
         return False, {}, "; ".join(errors) if errors else "Нет результатов"
