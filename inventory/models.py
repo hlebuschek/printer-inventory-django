@@ -1,6 +1,7 @@
 from django.db import models
 from django.db.models import Q
 from django.db.models.functions import Lower
+from django.utils import timezone
 
 
 class MatchRule(models.TextChoices):
@@ -148,6 +149,13 @@ class Printer(models.Model):
         verbose_name="Заменён на",
         help_text="Принтер, который заменил данный",
     )
+
+    # Итог HTTP-проверки, которая идёт перед каждым SNMP-опросом (services._http_check).
+    # По нему отличаем «завис SNMP, веб жив» от «принтер выключен» (services_reboot).
+    http_ok = models.BooleanField("Веб отвечает (перед опросом)", null=True, blank=True)
+    http_checked_at = models.DateTimeField("Веб проверен", null=True, blank=True)
+    http_code = models.PositiveSmallIntegerField("Веб: код ответа", null=True, blank=True)
+    http_note = models.CharField("Веб: заголовок или ошибка", max_length=200, blank=True)
 
     class Meta:
         verbose_name = "Принтер"
@@ -311,6 +319,7 @@ class InventoryAccess(models.Model):
             ("view_api_docs", "Can view API documentation"),
             ("manage_network_scan", "Can manage network scanning"),
             ("push_netscan_to_glpi", "Can put scanned printers on GLPI polling"),
+            ("manage_printer_reboot", "Can reboot printers with hung SNMP"),
         ]
         app_label = "inventory"
 
@@ -688,3 +697,186 @@ class DiscoveredDevice(models.Model):
 
     def __str__(self):
         return f"{self.ip_address} {self.serial_number or self.mac_address} ({self.get_status_display()})"
+
+
+# ──────────────────────────────────────────────────────────────────────────────
+# ПЕРЕЗАГРУЗКА ПРИНТЕРОВ С ЗАВИСШИМ SNMP (inventory/services_reboot.py)
+# ──────────────────────────────────────────────────────────────────────────────
+
+
+class RebootScenario(models.Model):
+    """
+    Сценарий перезагрузки через веб-интерфейс для модели: цепочка действий Selenium
+    (как в веб-парсере) плюс обязательная сверка серийника перед шагами перезагрузки.
+    """
+
+    device_model = models.OneToOneField(
+        "contracts.DeviceModel",
+        on_delete=models.CASCADE,
+        related_name="reboot_scenario",
+        verbose_name="Модель оборудования",
+    )
+    protocol = models.CharField(
+        "Протокол", max_length=5, default="http", choices=[("http", "HTTP"), ("https", "HTTPS")]
+    )
+    start_path = models.CharField("Стартовая страница", max_length=500, default="/")
+    actions = models.JSONField("Шаги", default=list, blank=True)
+    default_username = models.CharField(
+        "Логин по умолчанию", max_length=100, blank=True, help_text="Если у аппарата нет своей учётки"
+    )
+    default_password_enc = models.TextField("Пароль по умолчанию (зашифрован)", blank=True)
+    boot_wait_minutes = models.PositiveSmallIntegerField(
+        "Ждать загрузки, мин", default=10, help_text="Через сколько минут после перезагрузки опросить принтер"
+    )
+    is_active = models.BooleanField("Включён", default=True)
+    comment = models.TextField("Комментарий", blank=True)
+    updated_at = models.DateTimeField("Обновлён", auto_now=True)
+    updated_by = models.ForeignKey(
+        "auth.User", null=True, blank=True, on_delete=models.SET_NULL, related_name="+", verbose_name="Изменил"
+    )
+
+    class Meta:
+        verbose_name = "Сценарий перезагрузки"
+        verbose_name_plural = "Сценарии перезагрузки"
+        ordering = ["device_model__manufacturer__name", "device_model__name"]
+
+    def __str__(self):
+        return f"Перезагрузка {self.device_model}"
+
+    def set_default_password(self, raw: str):
+        from access.crypto import encrypt_token
+
+        self.default_password_enc = encrypt_token(raw) if raw else ""
+
+    def get_default_password(self) -> str:
+        from access.crypto import decrypt_token
+
+        return decrypt_token(self.default_password_enc) if self.default_password_enc else ""
+
+
+class PrinterWebCredential(models.Model):
+    """Учётка веб-интерфейса аппарата для перезагрузки. Пароль хранится зашифрованным (access.crypto)."""
+
+    printer = models.OneToOneField(
+        Printer, on_delete=models.CASCADE, related_name="web_credential", verbose_name="Принтер"
+    )
+    username = models.CharField("Логин", max_length=100)
+    password_enc = models.TextField("Пароль (зашифрован)", blank=True)
+    updated_at = models.DateTimeField("Обновлено", auto_now=True)
+    updated_by = models.ForeignKey(
+        "auth.User", null=True, blank=True, on_delete=models.SET_NULL, related_name="+", verbose_name="Изменил"
+    )
+
+    class Meta:
+        verbose_name = "Учётка веб-интерфейса принтера"
+        verbose_name_plural = "Учётки веб-интерфейса принтеров"
+
+    def __str__(self):
+        return f"{self.printer} — {self.username}"
+
+    def set_password(self, raw: str):
+        from access.crypto import encrypt_token
+
+        self.password_enc = encrypt_token(raw) if raw else ""
+
+    def get_password(self) -> str:
+        from access.crypto import decrypt_token
+
+        return decrypt_token(self.password_enc) if self.password_enc else ""
+
+
+class HungPrinter(models.Model):
+    """Текущее состояние принтера, который перестал отвечать по SNMP (одна запись на принтер)."""
+
+    HUNG = "hung"
+    WEB_ERROR = "web_error"
+    OFFLINE = "offline"
+    SCHEDULED = "scheduled"
+    QUEUED = "queued"
+    RUNNING = "running"
+    WAIT_POLL = "wait_poll"
+    FAILED = "failed"
+    NOT_HELPED = "not_helped"
+    RECOVERED = "recovered"
+    STATE_CHOICES = [
+        (HUNG, "SNMP не отвечает, веб доступен"),
+        (WEB_ERROR, "Веб отвечает ошибкой — только вручную"),
+        (OFFLINE, "Не отвечает ни SNMP, ни веб"),
+        (SCHEDULED, "Перезагрузка запланирована на ночь"),
+        (QUEUED, "В очереди на перезагрузку"),
+        (RUNNING, "Перезагружается"),
+        (WAIT_POLL, "Перезагружен, ждём опрос"),
+        (FAILED, "Ошибка перезагрузки"),
+        (NOT_HELPED, "Перезагрузка не помогает"),
+        (RECOVERED, "Опрашивается снова"),
+    ]
+    # Состояния, в которых по принтеру идёт работа — детектор их не сбрасывает
+    BUSY = [SCHEDULED, QUEUED, RUNNING, WAIT_POLL]
+
+    printer = models.OneToOneField(Printer, on_delete=models.CASCADE, related_name="hang", verbose_name="Принтер")
+    state = models.CharField("Состояние", max_length=12, choices=STATE_CHOICES, db_index=True)
+    message = models.TextField("Пояснение", blank=True)
+    detected_at = models.DateTimeField("Обнаружен", default=timezone.now)
+    checked_at = models.DateTimeField("Проверен", default=timezone.now)
+    last_success_at = models.DateTimeField("Последний успешный опрос", null=True, blank=True)
+    last_error = models.TextField("Последняя ошибка опроса", blank=True)
+    http_ok = models.BooleanField("Веб отвечает", null=True, blank=True)
+    http_checked_at = models.DateTimeField("Веб проверен", null=True, blank=True)
+    http_code = models.PositiveSmallIntegerField("Веб: код ответа", null=True, blank=True)
+    http_note = models.CharField("Веб: заголовок или ошибка", max_length=200, blank=True)
+
+    scheduled_at = models.DateTimeField("Запланировал: когда", null=True, blank=True)
+    scheduled_by = models.ForeignKey(
+        "auth.User", null=True, blank=True, on_delete=models.SET_NULL, related_name="+", verbose_name="Запланировал"
+    )
+    last_reboot_at = models.DateTimeField("Последняя перезагрузка", null=True, blank=True)
+    failed_reboots = models.PositiveSmallIntegerField("Перезагрузок без результата подряд", default=0)
+    recovered_at = models.DateTimeField("Восстановился", null=True, blank=True)
+
+    class Meta:
+        verbose_name = "Принтер с зависшим SNMP"
+        verbose_name_plural = "Принтеры с зависшим SNMP"
+        ordering = ["printer__ip_address"]
+
+    def __str__(self):
+        return f"{self.printer} — {self.get_state_display()}"
+
+
+class PrinterRebootLog(models.Model):
+    """История перезагрузок: что сделали и помогло ли."""
+
+    SENT = "sent"
+    ERROR = "error"
+    SERIAL_MISMATCH = "serial_mismatch"
+    SKIPPED = "skipped"
+    RESULT_CHOICES = [
+        (SENT, "Команда перезагрузки отправлена"),
+        (ERROR, "Ошибка сценария"),
+        (SERIAL_MISMATCH, "Серийник не совпал — не перезагружали"),
+        (SKIPPED, "Пропущено"),
+    ]
+    NIGHT = "night"
+    MANUAL = "manual"
+    TRIGGER_CHOICES = [(NIGHT, "Ночью по плану"), (MANUAL, "Вручную")]
+
+    printer = models.ForeignKey(Printer, on_delete=models.CASCADE, related_name="reboot_logs", verbose_name="Принтер")
+    started_at = models.DateTimeField("Начало", auto_now_add=True, db_index=True)
+    finished_at = models.DateTimeField("Окончание", null=True, blank=True)
+    trigger = models.CharField("Запуск", max_length=10, choices=TRIGGER_CHOICES, default=NIGHT)
+    user = models.ForeignKey(
+        "auth.User", null=True, blank=True, on_delete=models.SET_NULL, related_name="+", verbose_name="Кто запустил"
+    )
+    result = models.CharField("Результат", max_length=20, choices=RESULT_CHOICES, blank=True)
+    message = models.TextField("Пояснение", blank=True)
+    steps_log = models.JSONField("Шаги", default=list, blank=True)
+    recovered = models.BooleanField("Помогло", null=True, blank=True)
+    verified_at = models.DateTimeField("Проверено после перезагрузки", null=True, blank=True)
+
+    class Meta:
+        verbose_name = "Перезагрузка принтера"
+        verbose_name_plural = "Перезагрузки принтеров"
+        ordering = ["-started_at"]
+        indexes = [models.Index(fields=["printer", "-started_at"])]
+
+    def __str__(self):
+        return f"{self.printer} @ {self.started_at:%Y-%m-%d %H:%M} — {self.get_result_display()}"

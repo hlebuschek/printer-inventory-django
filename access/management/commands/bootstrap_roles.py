@@ -20,6 +20,7 @@ INV_APP_PERMS = {
     "web_parsing": ["inventory.manage_web_parsing", "inventory.view_web_parsing"],
     "netscan": "inventory.manage_network_scan",
     "netscan_glpi": "inventory.push_netscan_to_glpi",
+    "printer_reboot": "inventory.manage_printer_reboot",
 }
 
 CON_APP_PERMS = {
@@ -338,6 +339,10 @@ class Command(BaseCommand):
         # отдельная группа поверх «Сканирования сетей»
         netscan_glpi_codes = netscan_codes | {INV_APP_PERMS["netscan_glpi"]}
 
+        # === Перезагрузка принтеров с зависшим SNMP ===
+        # Отдельная группа: перезагружает чужое оборудование, поэтому не входит ни в одну другую роль.
+        reboot_codes = {INV_APP_PERMS["access"], INV_APP_PERMS["printer_reboot"]}
+
         # === Okdesk Groups ===
         # Okdesk Viewer — просмотр заявок
         okdesk_viewer_codes = set([CON_APP_PERMS["access"], dash_access])
@@ -394,6 +399,7 @@ class Command(BaseCommand):
             # Network scan
             "Network Scan": "Сканирование сетей",
             "Network Scan GLPI": "Сканирование сетей — постановка в GLPI",
+            "Printer Reboot": "Перезагрузка принтеров",
             # Access
             "User Administrator": "Пользователи — Управление",
         }
@@ -434,6 +440,7 @@ class Command(BaseCommand):
             # Network scan
             "Network Scan": netscan_codes,
             "Network Scan GLPI": netscan_glpi_codes,
+            "Printer Reboot": reboot_codes,
             # Access
             "User Administrator": user_admin_codes,
         }

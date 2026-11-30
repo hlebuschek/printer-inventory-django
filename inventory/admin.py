@@ -14,12 +14,15 @@ from contracts.models import DeviceModel
 
 from .models import (
     DiscoveredDevice,
+    HungPrinter,
     InventoryTask,
     NetworkScanRun,
     Organization,
     PageCounter,
     Printer,
     PrinterChangeLog,
+    PrinterRebootLog,
+    RebootScenario,
     ScanNetwork,
     WebParsingRule,
     WebParsingTemplate,
@@ -727,3 +730,30 @@ class DiscoveredDeviceAdmin(admin.ModelAdmin):
     search_fields = ("serial_number", "mac_address", "ip_address")
     list_select_related = ("network",)
     raw_id_fields = ("printer", "contract_device")
+
+
+@admin.register(RebootScenario)
+class RebootScenarioAdmin(admin.ModelAdmin):
+    # Пароль по умолчанию меняется только в конструкторе сценария (шифруется там)
+    list_display = ("device_model", "is_active", "default_username", "boot_wait_minutes", "updated_at")
+    list_filter = ("is_active",)
+    exclude = ("default_password_enc",)
+    raw_id_fields = ("device_model", "updated_by")
+
+
+@admin.register(HungPrinter)
+class HungPrinterAdmin(admin.ModelAdmin):
+    list_display = ("printer", "state", "last_success_at", "http_ok", "detected_at", "last_reboot_at", "failed_reboots")
+    list_filter = ("state",)
+    search_fields = ("printer__ip_address", "printer__serial_number")
+    list_select_related = ("printer",)
+    raw_id_fields = ("printer", "scheduled_by")
+
+
+@admin.register(PrinterRebootLog)
+class PrinterRebootLogAdmin(admin.ModelAdmin):
+    list_display = ("printer", "started_at", "trigger", "result", "recovered", "user")
+    list_filter = ("result", "trigger", "recovered")
+    search_fields = ("printer__ip_address", "printer__serial_number")
+    list_select_related = ("printer", "user")
+    raw_id_fields = ("printer", "user")

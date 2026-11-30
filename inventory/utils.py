@@ -87,18 +87,68 @@ def extract_mac_address(data):
     return None
 
 
-def send_device_get_request(ip_address, timeout=5):
+_ERROR_PAGE_RE = re.compile(r"not\s+found", re.I)
+_TITLE_RE = re.compile(r"<title[^>]*>(.*?)</title>", re.I | re.S)
+
+
+class _LegacyTLSAdapter(requests.adapters.HTTPAdapter):
+    """Самоподписанные сертификаты и старый TLS принтеров (как SSLAdapter веб-парсера)."""
+
+    def init_poolmanager(self, *args, **kwargs):
+        from urllib3.util.ssl_ import create_urllib3_context
+
+        ctx = create_urllib3_context()
+        ctx.set_ciphers("DEFAULT@SECLEVEL=1")
+        ctx.check_hostname = False
+        ctx.verify_mode = 0
+        kwargs["ssl_context"] = ctx
+        return super().init_poolmanager(*args, **kwargs)
+
+
+def probe_web(ip_address, timeout=5):
     """
-    HTTP GET на /status принтера.
+    GET на корень веб-интерфейса принтера (со следованием редиректам).
+
+    Returns: {"ok": bool, "code": int|None, "note": str}
+      ok=True  — страница отдаётся нормально;
+      code=None — не ответил (нет соединения/таймаут), note — ошибка;
+      ok=False и code задан — веб-сервер жив, но отдаёт ошибку (у Kyocera бывает «404 Page Not Found»
+      на любой странице): перезагрузить через веб не выйдет, только руками.
     """
+    import urllib3
+
+    urllib3.disable_warnings(urllib3.exceptions.InsecureRequestWarning)
+    session = requests.Session()
+    session.mount("https://", _LegacyTLSAdapter())
+    headers = {"User-Agent": "printer-inventory/1.0"}
     try:
-        url = f"http://{ip_address}/status"
-        headers = {"User-Agent": "printer-inventory/1.0"}
-        response = requests.get(url, headers=headers, timeout=timeout)
-        response.raise_for_status()
-        return True, None
+        resp = session.get(f"http://{ip_address}/", headers=headers, timeout=timeout, verify=False, stream=True)
+        body = resp.raw.read(65536, decode_content=True) or b""
+        resp.close()
     except Exception as e:
-        return False, str(e)
+        return {"ok": False, "code": None, "note": str(e)[:200]}
+    finally:
+        session.close()
+
+    text = body.decode(resp.encoding or "utf-8", errors="replace")
+    title = _TITLE_RE.search(text)
+    title = re.sub(r"\s+", " ", title.group(1)).strip() if title else ""
+    visible = re.sub(r"<[^>]+>", " ", text)
+    # Страница ошибки короткая; «not found» в большой странице интерфейса — не ошибка
+    error_page = len(visible.strip()) < 2000 and bool(_ERROR_PAGE_RE.search(title or visible[:500]))
+    ok = resp.status_code < 400 and not error_page
+    note = title[:200]
+    if not ok and not note:
+        note = re.sub(r"\s+", " ", visible).strip()[:200] or f"HTTP {resp.status_code}"
+    return {"ok": ok, "code": resp.status_code, "note": note}
+
+
+def send_device_get_request(ip_address, timeout=5):
+    """HTTP-проверка перед опросом: (веб отдаёт нормальную страницу, пояснение при ошибке)."""
+    res = probe_web(ip_address, timeout=timeout)
+    if res["ok"]:
+        return True, None
+    return False, res["note"] if res["code"] is None else f"HTTP {res['code']}: {res['note']}"
 
 
 def run_glpi_command(command, timeout=300):

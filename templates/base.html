@@ -69,7 +69,7 @@
 
             {% if perms.inventory.access_inventory_app %}
             <li class="nav-item">
-              <a class="nav-link {% if app == 'inventory' %}active{% endif %}" href="{% url 'index' %}">
+              <a class="nav-link {% if app == 'inventory' and url|slice:':8' != 'netscan_' and url|slice:':7' != 'reboot_' %}active{% endif %}" href="{% url 'index' %}">
                 <i class="bi bi-broadcast"></i> Опрос устройств
               </a>
             </li>
@@ -79,6 +79,14 @@
             <li class="nav-item">
               <a class="nav-link {% if request.resolver_match.url_name|slice:':8' == 'netscan_' %}active{% endif %}" href="{% url 'inventory:netscan_list' %}">
                 <i class="bi bi-diagram-3"></i> Сети
+              </a>
+            </li>
+            {% endif %}
+
+            {% if perms.inventory.manage_printer_reboot %}
+            <li class="nav-item">
+              <a class="nav-link {% if url|slice:':7' == 'reboot_' %}active{% endif %}" href="{% url 'inventory:reboot_hung_list' %}">
+                <i class="bi bi-arrow-repeat"></i> Зависший SNMP
               </a>
             </li>
             {% endif %}

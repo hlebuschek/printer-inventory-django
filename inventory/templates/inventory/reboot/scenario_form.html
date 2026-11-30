@@ -1,0 +1,364 @@
+{% extends "base.html" %}
+
+{% block title %}{% if scenario %}Сценарий {{ scenario.device_model }}{% else %}Новый сценарий перезагрузки{% endif %} — Printer Inventory{% endblock %}
+
+{% block content %}
+<div class="container-fluid py-3">
+  <div class="d-flex align-items-center justify-content-between mb-3">
+    <h4 class="mb-0">
+      <i class="bi bi-list-check"></i>
+      {% if scenario %}Сценарий перезагрузки: {{ scenario.device_model }}{% else %}Новый сценарий перезагрузки{% endif %}
+    </h4>
+    <a class="btn btn-outline-secondary" href="{% url 'inventory:reboot_scenario_list' %}"><i class="bi bi-arrow-left"></i> Все сценарии</a>
+  </div>
+
+  <div class="row g-3">
+    <div class="col-xl-6">
+      <form method="post" id="scenarioForm" autocomplete="off">
+        {% csrf_token %}
+        {{ form.actions_json }}
+        {% if form.non_field_errors %}<div class="alert alert-danger">{{ form.non_field_errors }}</div>{% endif %}
+        <div class="card mb-3">
+          <div class="card-body">
+            <div class="row g-2">
+              <div class="col-md-8">
+                <label class="form-label">{{ form.device_model.label }}</label>{{ form.device_model }}
+                <div class="text-danger small">{{ form.device_model.errors|join:" " }}</div>
+              </div>
+              <div class="col-md-4">
+                <label class="form-label">{{ form.boot_wait_minutes.label }}</label>{{ form.boot_wait_minutes }}
+              </div>
+              <div class="col-md-3">
+                <label class="form-label">{{ form.protocol.label }}</label>{{ form.protocol }}
+              </div>
+              <div class="col-md-9">
+                <label class="form-label">{{ form.start_path.label }}</label>{{ form.start_path }}
+                <div class="text-danger small">{{ form.start_path.errors|join:" " }}</div>
+              </div>
+              <div class="col-md-6">
+                <label class="form-label">{{ form.default_username.label }}</label>{{ form.default_username }}
+                <div class="form-text">{{ form.default_username.help_text }}</div>
+              </div>
+              <div class="col-md-6">
+                <label class="form-label">{{ form.default_password.label }}</label>{{ form.default_password }}
+                <div class="form-text">{% if has_default_password %}Задан. {% endif %}{{ form.default_password.help_text }}</div>
+                {% if has_default_password %}
+                <div class="form-check">{{ form.clear_default_password }} <label class="form-check-label" for="{{ form.clear_default_password.id_for_label }}">{{ form.clear_default_password.label }}</label></div>
+                {% endif %}
+              </div>
+              <div class="col-12">
+                <label class="form-label">{{ form.comment.label }}</label>{{ form.comment }}
+              </div>
+              <div class="col-12">
+                <div class="form-check">{{ form.is_active }} <label class="form-check-label" for="{{ form.is_active.id_for_label }}">{{ form.is_active.label }}</label></div>
+              </div>
+            </div>
+          </div>
+        </div>
+
+        <div class="card mb-3">
+          <div class="card-header d-flex justify-content-between align-items-center">
+            <span>Шаги</span>
+            <div class="btn-group btn-group-sm flex-wrap">
+              {% for key, title in action_types.items %}
+              <button type="button" class="btn btn-outline-primary add-step" data-type="{{ key }}">{{ title }}</button>
+              {% endfor %}
+            </div>
+          </div>
+          <div class="card-body">
+            <div class="small text-muted mb-2">
+              В поле ввода можно писать <code>{username}</code> и <code>{password}</code> — подставятся из учётки аппарата
+              (или по умолчанию). Шаги с отметкой «перезагрузка» выполняются только при настоящей перезагрузке
+              и только если до них прошла «Сверка серийника». Для Kyocera подтверждение обычно — «Подтвердить диалог».
+            </div>
+            <div id="steps"></div>
+            <div id="stepsValidation" class="small text-danger mt-2"></div>
+          </div>
+        </div>
+        <div class="d-flex gap-2">
+          <button class="btn btn-primary" type="submit"><i class="bi bi-check-lg"></i> Сохранить</button>
+        </div>
+      </form>
+      {% if scenario %}
+      <form method="post" action="{% url 'inventory:reboot_scenario_delete' scenario.pk %}" class="mt-3"
+            onsubmit="return confirm('Удалить сценарий для {{ scenario.device_model }}?');">
+        {% csrf_token %}
+        <button class="btn btn-sm btn-outline-danger" type="submit">Удалить сценарий</button>
+      </form>
+      {% endif %}
+    </div>
+
+    <div class="col-xl-6">
+      <div class="card">
+        <div class="card-header">Проверка на аппарате</div>
+        <div class="card-body">
+          <div class="row g-2 align-items-end mb-2">
+            <div class="col-md-8">
+              <label class="form-label">Аппарат этой модели</label>
+              <select class="form-select" id="testPrinter"><option value="">— выберите модель —</option></select>
+              <div class="form-text" id="testCred"></div>
+            </div>
+            <div class="col-md-4">
+              <label class="form-label">До шага (необязательно)</label>
+              <input class="form-control" id="testUpto" type="number" min="1" placeholder="все">
+            </div>
+          </div>
+          <div class="d-flex flex-wrap gap-2 mb-2">
+            <button class="btn btn-success" type="button" id="runPreview"><i class="bi bi-play"></i> Прогнать без перезагрузки</button>
+            {% if scenario %}
+            <button class="btn btn-outline-danger" type="button" id="runReboot">Перезагрузить аппарат сейчас</button>
+            {% endif %}
+          </div>
+          <div class="small text-muted mb-2">
+            Прогон открывает страницу через Selenium, выполняет шаги до первого шага перезагрузки и показывает,
+            что получилось. Кнопки «+ клик» / «+ ввод» под скриншотом добавляют шаг в конец сценария.
+            «Перезагрузить сейчас» берёт сохранённый сценарий.
+          </div>
+          <div id="testStatus" class="small"></div>
+          <div id="testSteps" class="small mb-2"></div>
+          <div id="testShot" class="mb-2"></div>
+
+          <div id="xpathBox" class="d-none mb-2">
+            <label class="form-label small mb-1">Проверить XPath на этой странице (текущий фрейм)</label>
+            <div class="input-group input-group-sm">
+              <input class="form-control" id="xpathInput" placeholder="//td[contains(., 'Серийный')]/following-sibling::td[1]">
+              <button class="btn btn-outline-secondary" type="button" id="xpathTest">Проверить</button>
+              <button class="btn btn-outline-primary" type="button" id="xpathSerial">+ сверка серийника</button>
+            </div>
+            <div class="small mt-1" id="xpathResult"></div>
+          </div>
+          <div id="testFrames" class="small mb-2"></div>
+          <div id="testElements"></div>
+        </div>
+      </div>
+    </div>
+  </div>
+</div>
+{% endblock %}
+
+{% block scripts %}
+{{ block.super }}
+<script>
+(function () {
+  const csrf = document.querySelector('meta[name="csrf-token"]').content;
+  const TYPES = {{ action_types_json|safe }};
+  const scenarioId = {{ scenario.pk|default:"null" }};
+  const hidden = document.getElementById("id_actions_json");
+  let steps = [];
+  try { steps = JSON.parse(hidden.value || "[]"); } catch (e) { steps = []; }
+  let lastHtml = "";
+
+  const esc = (s) => String(s ?? "").replace(/[&<>"']/g, (c) => ({"&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;", "'": "&#39;"}[c]));
+  const FIELDS = {
+    open: [["path", "Путь, например /startwlm/Start_Wlm.htm"]],
+    click: [["selector", "XPath или CSS кнопки/ссылки"], ["wait", "пауза, с"]],
+    send_keys: [["selector", "XPath или CSS поля"], ["value", "текст, {username} или {password}"], ["wait", "пауза, с"]],
+    wait: [["wait", "секунд"]],
+    accept_alert: [["wait", "пауза, с"]],
+    switch_frame: [["selector", "name/id фрейма, XPath, default или parent"]],
+    check_serial: [["xpath", "XPath текста с серийником"], ["regex", "regex (необязательно)"], ["wait", "пауза, с"]],
+  };
+  const CAN_REBOOT = ["click", "send_keys", "accept_alert"];
+
+  function render() {
+    const box = document.getElementById("steps");
+    if (!steps.length) { box.innerHTML = '<div class="text-muted small">Шагов нет — добавьте кнопками выше или из проверки на аппарате.</div>'; validate(); return; }
+    box.innerHTML = steps.map((s, i) => {
+      const inputs = (FIELDS[s.type] || []).map(([f, ph]) =>
+        `<input class="form-control form-control-sm step-in ${f === "wait" ? "" : "flex-grow-1"}" style="${f === "wait" ? "max-width:90px" : ""}"
+                data-i="${i}" data-f="${f}" placeholder="${esc(ph)}" value="${esc(s[f] ?? "")}">`).join("");
+      const reboot = CAN_REBOOT.includes(s.type)
+        ? `<label class="form-check-label small text-nowrap ms-1"><input type="checkbox" class="form-check-input step-reboot" data-i="${i}" ${s.reboot ? "checked" : ""}> перезагрузка</label>` : "";
+      return `<div class="d-flex gap-1 align-items-center mb-1 p-1 rounded ${s.reboot ? "border border-danger" : "border"}">
+        <span class="badge bg-secondary">${i + 1}</span>
+        <span class="small text-nowrap" style="min-width:130px">${esc(TYPES[s.type] || s.type)}</span>
+        ${inputs}${reboot}
+        <button type="button" class="btn btn-sm btn-link px-1 step-up" data-i="${i}" title="Выше"><i class="bi bi-arrow-up"></i></button>
+        <button type="button" class="btn btn-sm btn-link px-1 step-down" data-i="${i}" title="Ниже"><i class="bi bi-arrow-down"></i></button>
+        <button type="button" class="btn btn-sm btn-link text-danger px-1 step-del" data-i="${i}" title="Удалить"><i class="bi bi-x-lg"></i></button>
+      </div>`;
+    }).join("");
+    validate();
+  }
+
+  function validate() {
+    const errs = [];
+    const firstReboot = steps.findIndex((s) => s.reboot);
+    const firstCheck = steps.findIndex((s) => s.type === "check_serial");
+    if (firstReboot < 0) errs.push("отметьте шаг(и), которые отправляют перезагрузку");
+    if (firstCheck < 0 || (firstReboot >= 0 && firstCheck > firstReboot)) errs.push("до шагов перезагрузки нужна «Сверка серийника»");
+    document.getElementById("stepsValidation").textContent = errs.length ? "Пока нельзя перезагружать: " + errs.join("; ") : "";
+  }
+
+  function addStep(step) { steps.push(step); render(); }
+
+  document.querySelectorAll(".add-step").forEach((b) => b.addEventListener("click", () => {
+    const t = b.dataset.type;
+    const s = {type: t};
+    if (["click", "send_keys", "accept_alert", "check_serial", "switch_frame"].includes(t)) s.wait = 1;
+    if (t === "wait") s.wait = 3;
+    if (t === "open") s.path = "/";
+    addStep(s);
+  }));
+  document.getElementById("steps").addEventListener("input", (e) => {
+    const el = e.target;
+    if (!el.classList.contains("step-in")) return;
+    const s = steps[+el.dataset.i];
+    s[el.dataset.f] = el.dataset.f === "wait" ? (parseFloat(el.value) || 0) : el.value;
+  });
+  document.getElementById("steps").addEventListener("change", (e) => {
+    if (e.target.classList.contains("step-reboot")) { steps[+e.target.dataset.i].reboot = e.target.checked; render(); }
+  });
+  document.getElementById("steps").addEventListener("click", (e) => {
+    const b = e.target.closest("button");
+    if (!b) return;
+    const i = +b.dataset.i;
+    if (b.classList.contains("step-del")) steps.splice(i, 1);
+    else if (b.classList.contains("step-up") && i > 0) [steps[i - 1], steps[i]] = [steps[i], steps[i - 1]];
+    else if (b.classList.contains("step-down") && i < steps.length - 1) [steps[i + 1], steps[i]] = [steps[i], steps[i + 1]];
+    else return;
+    render();
+  });
+  document.getElementById("scenarioForm").addEventListener("submit", () => { hidden.value = JSON.stringify(steps); });
+  render();
+
+  // Аппараты модели
+  const modelSel = document.getElementById("id_device_model");
+  const printerSel = document.getElementById("testPrinter");
+  let printers = [];
+  async function loadPrinters() {
+    printerSel.innerHTML = '<option value="">— выберите модель —</option>';
+    if (!modelSel.value) return;
+    const resp = await fetch("{% url 'inventory:reboot_scenario_printers' %}?model=" + modelSel.value, {credentials: "same-origin"});
+    printers = (await resp.json()).printers || [];
+    printerSel.innerHTML = printers.length
+      ? printers.map((p) => `<option value="${p.id}">${esc(p.ip)} — ${esc(p.serial)}${p.org ? " — " + esc(p.org) : ""}${p.hung ? " [" + esc(p.hung) + "]" : ""}</option>`).join("")
+      : '<option value="">нет активных аппаратов этой модели</option>';
+    showCred();
+  }
+  function showCred() {
+    const p = printers.find((x) => String(x.id) === printerSel.value);
+    const def = document.getElementById("id_default_username").value;
+    document.getElementById("testCred").textContent = !p ? "" :
+      p.username ? `Учётка аппарата: ${p.username}${p.has_password ? " (пароль задан)" : " (без пароля)"}` :
+      def ? `Учётка по умолчанию: ${def}` : "Учётки нет — задайте на странице зависших или по умолчанию в сценарии";
+  }
+  modelSel.addEventListener("change", loadPrinters);
+  printerSel.addEventListener("change", showCred);
+  document.getElementById("id_default_username").addEventListener("input", showCred);
+  loadPrinters();
+
+  function showResult(r) {
+    const st = document.getElementById("testStatus");
+    const parts = [];
+    if (r.error) parts.push(`<div class="text-danger">${esc(r.error)}</div>`);
+    if (r.alert) parts.push(`<div class="text-warning">Открыт диалог: «${esc(r.alert)}» — добавьте шаг «Подтвердить диалог»</div>`);
+    if (r.url) parts.push(`<div class="text-muted">Страница: ${esc(r.url)}</div>`);
+    st.innerHTML = parts.join("");
+    document.getElementById("testSteps").innerHTML = (r.steps || []).map((s) =>
+      `<div class="${s.ok ? "" : "text-danger"}">${s.n ?? ""}${s.n !== null && s.n !== undefined ? ". " : ""}${esc(s.text)}</div>`).join("");
+    document.getElementById("testShot").innerHTML = r.screenshot
+      ? `<img class="img-fluid border" alt="скриншот" src="data:image/png;base64,${r.screenshot}">` : "";
+    lastHtml = r.html || "";
+    document.getElementById("xpathBox").classList.toggle("d-none", !lastHtml);
+    document.getElementById("testFrames").innerHTML = (r.frames || []).length
+      ? "Фреймы: " + r.frames.map((f) => {
+          const key = f.name || f.id;
+          return `<span class="me-2">${esc(key || f.src)}${key ? ` <button type="button" class="btn btn-sm btn-link p-0 add-frame" data-key="${esc(key)}">+ во фрейм</button>` : ""}</span>`;
+        }).join("") : "";
+    const els = r.elements || [];
+    document.getElementById("testElements").innerHTML = els.length ? `
+      <table class="table table-sm small align-middle mb-0"><thead><tr><th>Элемент</th><th>Текст</th><th>XPath</th><th></th></tr></thead><tbody>
+      ${els.map((e, i) => {
+        const isInput = ["input", "textarea", "select"].includes(e.tag) && !["button", "submit", "reset", "checkbox", "radio"].includes(e.type);
+        const btns = isInput
+          ? `<button type="button" class="btn btn-sm btn-outline-secondary py-0 add-el" data-i="${i}" data-v="{username}">+ логин</button>
+             <button type="button" class="btn btn-sm btn-outline-secondary py-0 add-el" data-i="${i}" data-v="{password}">+ пароль</button>`
+          : `<button type="button" class="btn btn-sm btn-outline-primary py-0 add-el" data-i="${i}">+ клик</button>`;
+        return `<tr><td class="text-nowrap">${esc(e.tag)}${e.type ? "[" + esc(e.type) + "]" : ""}</td><td>${esc(e.text)}</td>
+                <td><code class="small">${esc(e.xpath)}</code></td><td class="text-nowrap">${btns}</td></tr>`;
+      }).join("")}</tbody></table>` : "";
+    document.querySelectorAll(".add-el").forEach((b) => b.addEventListener("click", () => {
+      const e = els[+b.dataset.i];
+      if (b.dataset.v) addStep({type: "send_keys", selector: e.xpath, value: b.dataset.v, wait: 1});
+      else addStep({type: "click", selector: e.xpath, wait: 2});
+    }));
+    document.querySelectorAll(".add-frame").forEach((b) => b.addEventListener("click", () => addStep({type: "switch_frame", selector: b.dataset.key, wait: 1})));
+  }
+
+  document.getElementById("runPreview").addEventListener("click", async (ev) => {
+    if (!printerSel.value) { alert("Выберите аппарат"); return; }
+    const btn = ev.currentTarget;
+    btn.disabled = true;
+    document.getElementById("testStatus").innerHTML = '<span class="spinner-border spinner-border-sm"></span> Selenium открывает веб-интерфейс, это до минуты…';
+    try {
+      const resp = await fetch("{% url 'inventory:reboot_scenario_preview' %}", {
+        method: "POST", credentials: "same-origin",
+        headers: {"Content-Type": "application/json", "X-CSRFToken": csrf, "X-Requested-With": "XMLHttpRequest"},
+        body: JSON.stringify({
+          printer_id: printerSel.value, scenario_id: scenarioId,
+          protocol: document.getElementById("id_protocol").value,
+          start_path: document.getElementById("id_start_path").value,
+          default_username: document.getElementById("id_default_username").value,
+          default_password: document.getElementById("id_default_password").value,
+          actions: steps, upto: document.getElementById("testUpto").value || null,
+        }),
+      });
+      const r = await resp.json();
+      showResult(r);
+    } catch (e) {
+      document.getElementById("testStatus").innerHTML = `<span class="text-danger">Ошибка: ${esc(e)}</span>`;
+    } finally { btn.disabled = false; }
+  });
+
+  document.getElementById("xpathTest").addEventListener("click", () => {
+    const out = document.getElementById("xpathResult");
+    try {
+      const doc = new DOMParser().parseFromString(lastHtml, "text/html");
+      const res = doc.evaluate(document.getElementById("xpathInput").value, doc, null, XPathResult.ANY_TYPE, null);
+      const vals = [];
+      if (res.resultType === XPathResult.STRING_TYPE) vals.push(res.stringValue);
+      else if (res.resultType === XPathResult.NUMBER_TYPE) vals.push(String(res.numberValue));
+      else { let n; while ((n = res.iterateNext()) && vals.length < 5) vals.push((n.textContent || "").trim()); }
+      const p = printers.find((x) => String(x.id) === printerSel.value);
+      const norm = (s) => String(s).toUpperCase().replace(/[^A-Z0-9]/g, "");
+      const ok = p && vals.some((v) => norm(v).includes(norm(p.serial)));
+      out.innerHTML = vals.length
+        ? vals.map((v) => esc(v.slice(0, 120))).join(" | ") + (p ? (ok ? ' <span class="text-success">— серийник совпал</span>' : ' <span class="text-danger">— серийника аппарата нет</span>') : "")
+        : '<span class="text-danger">ничего не найдено</span>';
+    } catch (e) { out.innerHTML = `<span class="text-danger">${esc(e.message)}</span>`; }
+  });
+  document.getElementById("xpathSerial").addEventListener("click", () => {
+    const xp = document.getElementById("xpathInput").value.trim();
+    if (xp) addStep({type: "check_serial", xpath: xp, wait: 1});
+  });
+
+  const rebootBtn = document.getElementById("runReboot");
+  if (rebootBtn) rebootBtn.addEventListener("click", async () => {
+    const p = printers.find((x) => String(x.id) === printerSel.value);
+    if (!p) { alert("Выберите аппарат"); return; }
+    if (!confirm(`Перезагрузить ${p.ip} прямо сейчас по сохранённому сценарию? Если принтером пользуются, это заметят.`)) return;
+    const url = "{% url 'inventory:reboot_printer_now' 0 %}".replace("/0/", "/" + p.id + "/");
+    const resp = await fetch(url, {method: "POST", credentials: "same-origin", headers: {"X-CSRFToken": csrf, "X-Requested-With": "XMLHttpRequest"}});
+    const r = await resp.json();
+    const st = document.getElementById("testStatus");
+    if (!r.ok) { st.innerHTML = `<span class="text-danger">${esc(r.message)}</span>`; return; }
+    const progUrl = "{% url 'inventory:reboot_printer_progress' 0 %}".replace("/0/", "/" + p.id + "/");
+    const started = Date.now();
+    async function poll() {
+      const s = await (await fetch(progUrl, {credentials: "same-origin"})).json();
+      const waited = Math.round((Date.now() - started) / 1000);
+      let text = `${esc(s.state_display)}: ${esc(s.message)}`;
+      if (s.state === "queued" && waited > 30) text += ` — ждём воркер printer_reboot ${waited} с (запущен?)`;
+      st.innerHTML = text;
+      if (s.log && s.state !== "queued") {
+        document.getElementById("testSteps").innerHTML = (s.log.steps || []).map((x) =>
+          `<div class="${x.ok ? "" : "text-danger"}">${x.n ?? ""}. ${esc(x.text)}</div>`).join("");
+      }
+      if (["queued", "running", "wait_poll"].includes(s.state)) setTimeout(poll, 3000);
+    }
+    poll();
+  });
+})();
+</script>
+{% endblock %}

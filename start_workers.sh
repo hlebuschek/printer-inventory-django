@@ -34,6 +34,14 @@ celery -A printer_inventory worker \
     --max-tasks-per-child=50 \
     --hostname=worker_netscan@%h &
 
+# Воркер перезагрузки принтеров с зависшим SNMP (Selenium) — 1 процесс, перезагрузки по одной
+celery -A printer_inventory worker \
+    --queues=printer_reboot \
+    --loglevel=INFO \
+    --concurrency=1 \
+    --max-tasks-per-child=50 \
+    --hostname=worker_reboot@%h &
+
 # Воркер для задач демона
 celery -A printer_inventory worker \
     --queues=daemon \

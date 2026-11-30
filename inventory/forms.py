@@ -1,10 +1,11 @@
+import json
 import logging
 
 from django import forms
 
 from contracts.models import DeviceModel
 
-from .models import Organization, PollingMethod, Printer, ScanNetwork
+from .models import Organization, PollingMethod, Printer, RebootScenario, ScanNetwork
 
 logger = logging.getLogger(__name__)
 
@@ -235,3 +236,70 @@ class ScanNetworkForm(forms.ModelForm):
         if value < 1:
             raise forms.ValidationError("Минимум 1 час")
         return value
+
+
+class RebootScenarioForm(forms.ModelForm):
+    """Сценарий перезагрузки модели. Шаги приходят JSON-ом из конструктора; пароль — только на запись."""
+
+    actions_json = forms.CharField(widget=forms.HiddenInput(), required=False)
+    default_password = forms.CharField(
+        label="Пароль по умолчанию",
+        required=False,
+        widget=forms.PasswordInput(attrs={"autocomplete": "new-password"}),
+        help_text="Пусто — оставить как есть",
+    )
+    clear_default_password = forms.BooleanField(label="Удалить пароль по умолчанию", required=False)
+
+    class Meta:
+        model = RebootScenario
+        fields = [
+            "device_model",
+            "protocol",
+            "start_path",
+            "default_username",
+            "boot_wait_minutes",
+            "is_active",
+            "comment",
+        ]
+        widgets = {"comment": forms.Textarea(attrs={"rows": 2})}
+
+    def __init__(self, *args, **kwargs):
+        super().__init__(*args, **kwargs)
+        self.fields["device_model"].queryset = DeviceModel.objects.select_related("manufacturer").order_by(
+            "manufacturer__name", "name"
+        )
+        self.fields["actions_json"].initial = json.dumps(self.instance.actions or [], ensure_ascii=False)
+        for field in self.fields.values():
+            if isinstance(field.widget, forms.HiddenInput):
+                continue
+            css = "form-check-input" if isinstance(field.widget, forms.CheckboxInput) else "form-control"
+            if isinstance(field.widget, forms.Select):
+                css = "form-select"
+            field.widget.attrs.setdefault("class", css)
+
+    def clean_start_path(self):
+        path = self.cleaned_data["start_path"].strip() or "/"
+        if not path.startswith("/"):
+            raise forms.ValidationError("Путь должен начинаться с /")
+        return path
+
+    def clean_actions_json(self):
+        raw = self.cleaned_data.get("actions_json") or "[]"
+        try:
+            actions = json.loads(raw)
+        except ValueError:
+            raise forms.ValidationError("Шаги сценария не разобрать")
+        if not isinstance(actions, list) or not all(isinstance(a, dict) for a in actions):
+            raise forms.ValidationError("Шаги сценария не разобрать")
+        return actions
+
+    def save(self, commit=True):
+        instance = super().save(commit=False)
+        instance.actions = self.cleaned_data["actions_json"]
+        if self.cleaned_data.get("clear_default_password"):
+            instance.set_default_password("")
+        elif self.cleaned_data.get("default_password"):
+            instance.set_default_password(self.cleaned_data["default_password"])
+        if commit:
+            instance.save()
+        return instance

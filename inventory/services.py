@@ -21,7 +21,7 @@ from .utils import (
     extract_mac_address,
     extract_page_counters,
     run_glpi_command,
-    send_device_get_request,
+    probe_web,
     validate_against_history,
     validate_inventory,
     xml_to_json,
@@ -579,6 +579,19 @@ def extract_device_info_from_xml(xml_input: Union[str, os.PathLike, bytes]) -> d
 # ──────────────────────────────────────────────────────────────────────────────
 
 
+def _http_check(printer: Printer) -> bool:
+    """GET на веб принтера перед SNMP-опросом; результат запоминаем для поиска зависших по SNMP.
+
+    update() — чтобы не трогать auto_now last_updated и не перетирать другие поля."""
+    res = probe_web(printer.ip_address)
+    if not res["ok"]:
+        logger.warning(f"HTTP check failed for {printer.ip_address}: {res['code'] or ''} {res['note']}")
+    Printer.objects.filter(pk=printer.pk).update(
+        http_ok=res["ok"], http_code=res["code"], http_note=res["note"][:200], http_checked_at=timezone.now()
+    )
+    return res["ok"]
+
+
 def _run_snmp_inventory(printer: Printer) -> Tuple[bool, Optional[str], str]:
     """
     Выполняет SNMP опрос через GLPI Agent.
@@ -591,9 +604,7 @@ def _run_snmp_inventory(printer: Printer) -> Tuple[bool, Optional[str], str]:
 
     # HTTP проверка (опционально)
     if getattr(settings, "HTTP_CHECK", True):
-        ok_check, err = send_device_get_request(ip)
-        if not ok_check:
-            logger.warning(f"HTTP check failed for {ip}: {err}")
+        _http_check(printer)
 
     # Проверяем агент GLPI
     glpi_ok, glpi_msg = _validate_glpi_installation()
@@ -1181,9 +1192,7 @@ def run_inventory_for_printer(
             if not xml_path:
                 # HTTP проверка (опционально)
                 if getattr(settings, "HTTP_CHECK", True):
-                    ok_check, err = send_device_get_request(ip)
-                    if not ok_check:
-                        logger.warning(f"HTTP check failed for {ip}: {err}")
+                    _http_check(printer)
 
                 # Проверяем агент GLPI
                 glpi_ok, glpi_msg = _validate_glpi_installation()
