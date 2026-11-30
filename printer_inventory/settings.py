@@ -419,6 +419,11 @@ CELERY_TASK_ROUTES = {
     "inventory.tasks.scan_network_chunk_task": {"queue": "netscan"},
     "inventory.tasks.check_network_glpi_task": {"queue": "netscan"},
     "inventory.tasks.push_network_glpi_task": {"queue": "netscan"},
+    # Перезагрузка принтеров с зависшим SNMP - своя очередь и свой воркер (Selenium, по одному)
+    "inventory.tasks.detect_hung_printers_task": {"queue": "printer_reboot"},
+    "inventory.tasks.dispatch_night_reboots_task": {"queue": "printer_reboot"},
+    "inventory.tasks.reboot_printer_task": {"queue": "printer_reboot"},
+    "inventory.tasks.verify_reboot_task": {"queue": "printer_reboot"},
     # GLPI интеграция - высокий приоритет для быстрого тестирования после релиза
     "integrations.tasks.check_all_devices_in_glpi": {"queue": "high_priority"},
     "integrations.tasks.check_single_device_in_glpi": {"queue": "high_priority"},
@@ -495,6 +500,17 @@ CELERY_BEAT_SCHEDULE = {
         "schedule": crontab(minute="*/15"),  # сам решает, каким сетям подошёл интервал
         "options": {"queue": "netscan"},
     },
+    "printer-reboot-detect-hourly": {
+        "task": "inventory.tasks.detect_hung_printers_task",
+        "schedule": crontab(minute=45),  # после часового опроса (XX:00)
+        "options": {"queue": "printer_reboot"},
+    },
+    "printer-reboot-night-dispatch": {
+        # окно проверяет сама задача (REBOOT_WINDOW_START..END), здесь — с запасом по часам
+        "task": "inventory.tasks.dispatch_night_reboots_task",
+        "schedule": crontab(minute="*/10"),
+        "options": {"queue": "printer_reboot"},
+    },
     "cleanup-old-glpi-syncs-weekly": {
         "task": "integrations.tasks.cleanup_old_glpi_syncs",
         "schedule": crontab(hour=4, minute=30, day_of_week=0),  # Воскресенье 04:30
@@ -525,6 +541,8 @@ CELERY_TASK_QUEUES = (
     Queue("exports", exchange=default_exchange, routing_key="exports"),
     # Сканирование сетей glpi-netdiscovery — отдельно от опроса, чтобы результат был сразу
     Queue("netscan", exchange=default_exchange, routing_key="netscan"),
+    # Перезагрузка принтеров с зависшим SNMP (Selenium) — свой воркер на 1 процесс
+    Queue("printer_reboot", exchange=default_exchange, routing_key="printer_reboot"),
 )
 
 CELERY_TASK_ANNOTATIONS = {
@@ -774,6 +792,19 @@ NETSCAN_GLPI_BATCH = int(os.getenv("NETSCAN_GLPI_BATCH", "40"))  # устрой�
 NETSCAN_GLPI_PUSH_BATCH = int(os.getenv("NETSCAN_GLPI_PUSH_BATCH", "10"))  # устройств на задачу постановки в GLPI
 # Перед переносом прежнего диапазона GLPI опросить его адрес вживую (не занят ли другим устройством)
 NETSCAN_GLPI_PUSH_LIVE_CHECK = os.getenv("NETSCAN_GLPI_PUSH_LIVE_CHECK", "True").strip().lower() == "true"
+
+# ──────────────────────────────────────────────────────────────────────────────
+# ПЕРЕЗАГРУЗКА ПРИНТЕРОВ С ЗАВИСШИМ SNMP (inventory/services_reboot.py)
+# ──────────────────────────────────────────────────────────────────────────────
+REBOOT_HUNG_HOURS = int(os.getenv("REBOOT_HUNG_HOURS", "24"))  # ни одного ответа по SNMP за столько часов
+REBOOT_WINDOW_START = int(os.getenv("REBOOT_WINDOW_START", "1"))  # ночное окно, час по времени сервера
+REBOOT_WINDOW_END = int(os.getenv("REBOOT_WINDOW_END", "5"))  # до этого часа (не включая)
+REBOOT_MAX_PER_NIGHT = int(os.getenv("REBOOT_MAX_PER_NIGHT", "50"))
+REBOOT_MIN_INTERVAL_HOURS = int(os.getenv("REBOOT_MIN_INTERVAL_HOURS", "72"))  # не чаще раза в 3 суток на принтер
+REBOOT_MAX_FAILED = int(os.getenv("REBOOT_MAX_FAILED", "2"))  # столько раз не помогло — больше не планируем
+REBOOT_VERIFY_EXTRA_MINUTES = int(os.getenv("REBOOT_VERIFY_EXTRA_MINUTES", "6"))  # запас на опрос после загрузки
+# Если «зависли» больше этой доли опрошенных — это сбой опроса у нас, состояния не трогаем
+REBOOT_MASS_FAILURE_SHARE = float(os.getenv("REBOOT_MASS_FAILURE_SHARE", "0.3"))
 
 APP_ACCESS_RULES = {
     "inventory": "inventory.access_inventory_app",

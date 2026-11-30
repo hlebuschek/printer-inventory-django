@@ -508,3 +508,73 @@ def push_network_glpi_task(network_id: int, user_id: int = None):
         return
     if more:
         push_network_glpi_task.apply_async((network_id, user_id), queue=NETSCAN_QUEUE)
+
+
+# ──────────────────────────────────────────────────────────────────────────────
+# ПЕРЕЗАГРУЗКА ПРИНТЕРОВ С ЗАВИСШИМ SNMP
+# Своя очередь printer_reboot и свой воркер на 1 процесс: Selenium тяжёлый, а перезагрузки
+# по одной не перегружают сеть и проще разбирать по логу.
+# ──────────────────────────────────────────────────────────────────────────────
+
+REBOOT_QUEUE = "printer_reboot"
+
+
+@shared_task(queue=REBOOT_QUEUE, ignore_result=True, soft_time_limit=60 * 5, time_limit=60 * 6)
+def detect_hung_printers_task():
+    """Раз в час: кто за сутки ни разу не ответил по SNMP, но отвечает по вебу."""
+    from .services_reboot import detect_hung, set_detect_progress
+
+    set_detect_progress(started_at=timezone.now().isoformat(), finished_at=None, error="")
+    try:
+        stats = detect_hung()
+    except Exception as exc:
+        logger.error(f"printer_reboot: поиск зависших упал: {exc}", exc_info=True)
+        set_detect_progress(finished_at=timezone.now().isoformat(), error=str(exc))
+        raise
+    set_detect_progress(finished_at=timezone.now().isoformat(), stats=stats)
+    return stats
+
+
+@shared_task(queue=REBOOT_QUEUE, ignore_result=True)
+def dispatch_night_reboots_task():
+    """Каждые 10 минут в ночном окне: запланированные — в очередь перезагрузки."""
+    from .services_reboot import take_due_reboots
+
+    printer_ids = take_due_reboots()
+    for printer_id in printer_ids:
+        reboot_printer_task.apply_async((printer_id, "night"), queue=REBOOT_QUEUE)
+    if printer_ids:
+        logger.info(f"printer_reboot: в очередь перезагрузки {len(printer_ids)} принтеров")
+    return len(printer_ids)
+
+
+@shared_task(queue=REBOOT_QUEUE, ignore_result=True, soft_time_limit=60 * 4, time_limit=60 * 5)
+def reboot_printer_task(printer_id: int, trigger: str = "night", user_id: Optional[int] = None):
+    from django.conf import settings
+
+    from .models import HungPrinter
+    from .services_reboot import reboot_printer
+
+    try:
+        out = reboot_printer(printer_id, trigger=trigger, user_id=user_id)
+    except Exception as exc:
+        logger.error(f"printer_reboot: перезагрузка принтера {printer_id} упала: {exc}", exc_info=True)
+        HungPrinter.objects.filter(printer_id=printer_id).update(
+            state=HungPrinter.FAILED, message=f"Ошибка: {exc}"[:2000]
+        )
+        return {"result": "error", "message": str(exc)}
+
+    if out.get("result") == "sent":
+        wait = out["wait_minutes"] * 60
+        # Внеочередной опрос после загрузки и проверка результата чуть позже (опрос идёт до 5 мин)
+        run_inventory_task_priority.apply_async((printer_id,), countdown=wait)
+        extra = int(getattr(settings, "REBOOT_VERIFY_EXTRA_MINUTES", 6)) * 60
+        verify_reboot_task.apply_async((printer_id, out["log_id"]), countdown=wait + extra, queue=REBOOT_QUEUE)
+    return out
+
+
+@shared_task(queue=REBOOT_QUEUE, ignore_result=True)
+def verify_reboot_task(printer_id: int, log_id: int):
+    from .services_reboot import verify_after_reboot
+
+    return verify_after_reboot(printer_id, log_id)

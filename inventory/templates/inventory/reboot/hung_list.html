@@ -1,0 +1,285 @@
+{% extends "base.html" %}
+
+{% block title %}Зависший SNMP — Printer Inventory{% endblock %}
+
+{% block content %}
+<div class="container-fluid py-3">
+  <div class="d-flex align-items-start justify-content-between mb-3 gap-3 flex-wrap">
+    <div>
+      <h4 class="mb-0"><i class="bi bi-arrow-repeat"></i> Зависший SNMP</h4>
+      <div class="text-muted small">
+        За {{ hung_hours }} ч ни одного ответа по SNMP, но веб-интерфейс отвечает (проверка перед каждым опросом).
+        Такие принтеры обычно оживают после перезагрузки. Запланированные перезагружаются ночью, {{ window }}
+        по времени сервера, по сценарию модели; перед перезагрузкой сверяется серийник на странице принтера.
+        Если веб отвечает страницей ошибки (например «404 Page Not Found» у Kyocera) — через веб не перезагрузить,
+        такие на вкладке «Веб с ошибкой», только вручную.
+      </div>
+    </div>
+    <div class="d-flex flex-wrap gap-2">
+      <form method="post" action="{% url 'inventory:reboot_detect_now' %}">
+        {% csrf_token %}
+        <button class="btn btn-outline-primary" type="submit"><i class="bi bi-search"></i> Проверить сейчас</button>
+      </form>
+      {% if tab == "active" %}
+      <form method="post" action="{% url 'inventory:reboot_schedule_all' %}"
+            onsubmit="return confirm('Запланировать на ночь ({{ window }}) перезагрузку {{ schedulable }} принтеров?');">
+        {% csrf_token %}
+        <button class="btn btn-primary" type="submit" {% if not schedulable %}disabled{% endif %}>
+          <i class="bi bi-moon"></i> Все на ночь ({{ schedulable }})
+        </button>
+      </form>
+      {% endif %}
+      <a class="btn btn-outline-success" href="{% url 'inventory:reboot_export' %}?tab={{ tab }}">
+        <i class="bi bi-file-earmark-excel"></i> Excel
+      </a>
+      <a class="btn btn-outline-secondary" href="{% url 'inventory:reboot_scenario_list' %}">
+        <i class="bi bi-list-check"></i> Сценарии ({{ scenarios_total }})
+      </a>
+    </div>
+  </div>
+
+  <div id="detect-box" class="alert alert-info py-2 small {% if not detect.queued_at and not detect.started_at %}d-none{% endif %}"
+       data-queued="{{ detect.queued_at|default:'' }}" data-started="{{ detect.started_at|default:'' }}"
+       data-finished="{{ detect.finished_at|default:'' }}">
+    <span id="detect-text">
+      {% if detect.finished_at %}
+        Последняя проверка: {% if detect.error %}ошибка — {{ detect.error }}{% elif detect.stats.mass_failure %}{{ detect.stats.mass_failure }}{% else %}опрошено {{ detect.stats.polled }}, зависли {{ detect.stats.hung }}, веб с ошибкой {{ detect.stats.web_error|default:0 }}, не отвечают {{ detect.stats.offline }}, ожили {{ detect.stats.recovered }}{% endif %}
+      {% else %}Проверка идёт…{% endif %}
+    </span>
+  </div>
+
+  <ul class="nav nav-tabs mb-3">
+    {% for key, title, n in tabs %}
+    <li class="nav-item">
+      <a class="nav-link {% if key == tab %}active{% endif %}" href="?tab={{ key }}">
+        {{ title }} <span class="badge bg-secondary">{{ n }}</span>
+      </a>
+    </li>
+    {% endfor %}
+  </ul>
+
+  {% if tab == "history" %}
+    {% if logs %}
+    <div class="table-responsive">
+      <table class="table table-sm table-hover align-middle">
+        <thead><tr>
+          <th>Время</th><th>IP</th><th>Серийник</th><th>Модель</th><th>Организация</th>
+          <th>Запуск</th><th>Результат</th><th>Пояснение</th><th>Помогло</th><th>Шаги</th>
+        </tr></thead>
+        <tbody>
+        {% for r in logs %}
+          <tr>
+            <td class="text-nowrap">{{ r.started_at|date:"d.m.Y H:i" }}</td>
+            <td><code>{{ r.printer.ip_address }}</code></td>
+            <td>{{ r.printer.serial_number }}</td>
+            <td class="small">{{ r.printer.model_display }}</td>
+            <td class="small">{{ r.printer.organization.name|default:"—" }}</td>
+            <td class="small">{{ r.get_trigger_display }}{% if r.user %} ({{ r.user.username }}){% endif %}</td>
+            <td>
+              {% if r.result == "sent" %}<span class="badge bg-success">{{ r.get_result_display }}</span>
+              {% elif r.result %}<span class="badge bg-danger">{{ r.get_result_display }}</span>
+              {% else %}<span class="badge bg-info">выполняется</span>{% endif %}
+            </td>
+            <td class="small">{{ r.message }}</td>
+            <td>{% if r.recovered is None %}—{% elif r.recovered %}<span class="badge bg-success">да</span>{% else %}<span class="badge bg-warning text-dark">нет</span>{% endif %}</td>
+            <td>
+              {% if r.steps_log %}
+              <details class="small"><summary>{{ r.steps_log|length }}</summary>
+                {% for s in r.steps_log %}<div class="{% if not s.ok %}text-danger{% endif %}">{{ s.n|default:"" }}. {{ s.text }}</div>{% endfor %}
+              </details>
+              {% endif %}
+            </td>
+          </tr>
+        {% endfor %}
+        </tbody>
+      </table>
+    </div>
+    {% else %}<div class="alert alert-secondary">Перезагрузок пока не было.</div>{% endif %}
+  {% elif rows %}
+  <div class="table-responsive">
+    <table class="table table-sm table-hover align-middle">
+      <thead><tr>
+        <th>IP</th><th>Серийник</th><th>Модель</th><th>Организация</th>
+        <th>Последний успех</th><th>Последняя ошибка</th><th>Веб</th>
+        <th>Учётка</th><th>Состояние</th><th class="text-end">Действия</th>
+      </tr></thead>
+      <tbody>
+      {% for hp in rows %}
+        <tr data-row="{{ hp.id }}">
+          <td><code>{{ hp.printer.ip_address }}</code>
+            <a href="http://{{ hp.printer.ip_address }}/" target="_blank" rel="noopener" class="small ms-1" title="Открыть веб"><i class="bi bi-box-arrow-up-right"></i></a>
+          </td>
+          <td>{{ hp.printer.serial_number }}</td>
+          <td class="small">
+            {{ hp.printer.model_display|default:"—" }}
+            {% if hp.scenario %}
+              <a class="badge bg-light text-dark border text-decoration-none" href="{% url 'inventory:reboot_scenario_edit' hp.scenario.pk %}">сценарий</a>
+            {% elif hp.printer.device_model_id %}
+              <a class="badge bg-warning text-dark text-decoration-none" href="{% url 'inventory:reboot_scenario_add' %}?model={{ hp.printer.device_model_id }}">нет сценария</a>
+            {% endif %}
+          </td>
+          <td class="small">{{ hp.printer.organization.name|default:"—" }}</td>
+          <td class="small text-nowrap">{{ hp.last_success_at|date:"d.m.Y H:i"|default:"—" }}</td>
+          <td class="small text-muted" style="max-width: 260px;">{{ hp.last_error|truncatechars:90 }}</td>
+          <td class="small text-nowrap">
+            {% if hp.http_ok %}<span class="text-success">да</span>{% elif hp.http_code %}<span class="text-warning" title="{{ hp.http_note }}">HTTP {{ hp.http_code }}</span>{% elif hp.http_ok is None %}—{% else %}<span class="text-danger" title="{{ hp.http_note }}">нет</span>{% endif %}
+            {% if hp.http_note and not hp.http_ok %}<div class="small text-muted text-truncate" style="max-width: 160px;" title="{{ hp.http_note }}">{{ hp.http_note }}</div>{% endif %}
+            <div class="text-muted">{{ hp.http_checked_at|date:"d.m H:i" }}</div>
+          </td>
+          <td class="small">
+            {% if hp.needs_cred or hp.cred_source %}
+            <a href="#" class="cred-link" data-printer="{{ hp.printer.id }}" data-ip="{{ hp.printer.ip_address }}"
+               data-username="{% if hp.cred_source == 'printer' %}{{ hp.printer.web_credential.username }}{% endif %}">
+              {% if hp.cred_source == "printer" %}своя{% elif hp.cred_source == "scenario" %}по умолчанию{% else %}<span class="text-danger">задать</span>{% endif %}
+            </a>
+            {% else %}—{% endif %}
+          </td>
+          <td>
+            <span class="badge state-badge" data-state="{{ hp.state }}">{{ hp.get_state_display }}</span>
+            <div class="small state-msg">{{ hp.message }}</div>
+            {% if hp.blockers and hp.state != "scheduled" %}<div class="small text-danger">{{ hp.blockers|join:"; " }}</div>{% endif %}
+            {% if hp.scheduled_by and hp.state == "scheduled" %}<div class="small text-muted">поставил {{ hp.scheduled_by.username }}</div>{% endif %}
+          </td>
+          <td class="text-end text-nowrap">
+            {% if hp.state == "scheduled" %}
+              <form method="post" action="{% url 'inventory:reboot_cancel' hp.pk %}" class="d-inline">
+                {% csrf_token %}<input type="hidden" name="next" value="{{ request.get_full_path }}">
+                <button class="btn btn-sm btn-outline-secondary">Отменить</button>
+              </form>
+            {% elif hp.state == "hung" or hp.state == "failed" or hp.state == "not_helped" %}
+              {% if not hp.blockers %}
+              <form method="post" action="{% url 'inventory:reboot_schedule' hp.pk %}" class="d-inline">
+                {% csrf_token %}<input type="hidden" name="next" value="{{ request.get_full_path }}">
+                <button class="btn btn-sm btn-primary"><i class="bi bi-moon"></i> На ночь</button>
+              </form>
+              {% endif %}
+            {% endif %}
+            {% if hp.scenario and hp.state != "queued" and hp.state != "running" and hp.state != "offline" and hp.state != "web_error" %}
+              <form method="post" action="{% url 'inventory:reboot_printer_now' hp.printer.id %}" class="d-inline"
+                    onsubmit="return confirm('Перезагрузить {{ hp.printer.ip_address }} прямо сейчас? Если принтером пользуются, это заметят.');">
+                {% csrf_token %}<input type="hidden" name="next" value="{{ request.get_full_path }}">
+                <button class="btn btn-sm btn-outline-danger">Сейчас</button>
+              </form>
+            {% endif %}
+          </td>
+        </tr>
+      {% endfor %}
+      </tbody>
+    </table>
+  </div>
+  {% else %}
+    <div class="alert alert-secondary">
+      {% if tab == "active" %}Зависших принтеров нет.{% elif tab == "web_error" %}Нет принтеров, у которых веб отдаёт ошибку.{% elif tab == "offline" %}Нет принтеров, которые не отвечают совсем.{% else %}Пусто.{% endif %}
+    </div>
+  {% endif %}
+</div>
+
+<div class="modal fade" id="credModal" tabindex="-1">
+  <div class="modal-dialog">
+    <form class="modal-content" id="credForm" autocomplete="off">
+      <div class="modal-header">
+        <h5 class="modal-title">Учётка веб-интерфейса <span id="credIp"></span></h5>
+        <button type="button" class="btn-close" data-bs-dismiss="modal"></button>
+      </div>
+      <div class="modal-body">
+        <div class="mb-2">
+          <label class="form-label">Логин</label>
+          <input class="form-control" name="username" id="credUser" required>
+        </div>
+        <div class="mb-2">
+          <label class="form-label">Пароль</label>
+          <input class="form-control" name="password" type="password" autocomplete="new-password">
+          <div class="form-text">Пусто — оставить прежний. Хранится зашифрованным, обратно не показывается.</div>
+        </div>
+        <div class="text-danger small" id="credError"></div>
+      </div>
+      <div class="modal-footer">
+        <button type="button" class="btn btn-outline-danger me-auto" id="credClear">Удалить учётку</button>
+        <button type="button" class="btn btn-secondary" data-bs-dismiss="modal">Закрыть</button>
+        <button type="submit" class="btn btn-primary">Сохранить</button>
+      </div>
+    </form>
+  </div>
+</div>
+{% endblock %}
+
+{% block scripts %}
+{{ block.super }}
+<script>
+(function () {
+  const csrf = document.querySelector('meta[name="csrf-token"]').content;
+  const COLORS = {
+    hung: "bg-warning text-dark", web_error: "bg-danger", offline: "bg-secondary", scheduled: "bg-primary", queued: "bg-info text-dark",
+    running: "bg-info text-dark", wait_poll: "bg-info text-dark", failed: "bg-danger", not_helped: "bg-danger",
+    recovered: "bg-success",
+  };
+  const BUSY = ["queued", "running", "wait_poll"];
+  function paint(badge, state) {
+    badge.className = "badge state-badge " + (COLORS[state] || "bg-secondary");
+    badge.dataset.state = state;
+  }
+  document.querySelectorAll(".state-badge").forEach((b) => paint(b, b.dataset.state));
+
+  // Учётка аппарата
+  const modalEl = document.getElementById("credModal");
+  const modal = modalEl ? new bootstrap.Modal(modalEl) : null;
+  let credPrinter = null;
+  const credUrl = (id) => "{% url 'inventory:reboot_printer_credential' 0 %}".replace("/0/", "/" + id + "/");
+  document.querySelectorAll(".cred-link").forEach((a) => a.addEventListener("click", (e) => {
+    e.preventDefault();
+    credPrinter = a.dataset.printer;
+    document.getElementById("credIp").textContent = a.dataset.ip;
+    document.getElementById("credUser").value = a.dataset.username || "";
+    document.getElementById("credForm").password.value = "";
+    document.getElementById("credError").textContent = "";
+    modal.show();
+  }));
+  async function sendCred(body) {
+    const resp = await fetch(credUrl(credPrinter), {
+      method: "POST", body, credentials: "same-origin",
+      headers: {"X-CSRFToken": csrf, "X-Requested-With": "XMLHttpRequest"},
+    });
+    const data = await resp.json();
+    if (!data.ok) { document.getElementById("credError").textContent = data.error || "Ошибка"; return; }
+    window.location.reload();
+  }
+  document.getElementById("credForm")?.addEventListener("submit", (e) => { e.preventDefault(); sendCred(new FormData(e.target)); });
+  document.getElementById("credClear")?.addEventListener("click", () => {
+    if (!confirm("Удалить логин и пароль этого аппарата?")) return;
+    const fd = new FormData(); fd.append("clear", "1"); sendCred(fd);
+  });
+
+  // Живой статус: проверка и строки, по которым идёт перезагрузка
+  const box = document.getElementById("detect-box");
+  const detectRunning = () => box.dataset.queued && !box.dataset.finished || (box.dataset.started && !box.dataset.finished);
+  const anyBusy = () => [...document.querySelectorAll(".state-badge")].some((b) => BUSY.includes(b.dataset.state));
+  if (!detectRunning() && !anyBusy()) return;
+
+  async function tick() {
+    try {
+      const resp = await fetch("{% url 'inventory:reboot_hung_status' %}", {credentials: "same-origin", headers: {"X-Requested-With": "XMLHttpRequest"}});
+      if (!resp.ok) throw new Error(resp.status);
+      const s = await resp.json();
+      const d = s.detect || {};
+      if (detectRunning()) {
+        if (d.finished_at) { box.dataset.finished = d.finished_at; window.location.reload(); return; }
+        const waited = d.queued_at ? (Date.parse(s.now) - Date.parse(d.queued_at)) / 1000 : 0;
+        document.getElementById("detect-text").textContent = d.started_at
+          ? "Проверка идёт…"
+          : (waited > 30 ? "Ждём воркер printer_reboot (не запущен?) — задача в очереди " + Math.round(waited) + " с" : "Проверка в очереди…");
+      }
+      const byId = Object.fromEntries(s.rows.map((r) => [String(r.id), r]));
+      document.querySelectorAll("tr[data-row]").forEach((tr) => {
+        const r = byId[tr.dataset.row];
+        if (!r) return;
+        const badge = tr.querySelector(".state-badge");
+        if (badge.dataset.state !== r.state) { paint(badge, r.state); badge.textContent = r.state_display; }
+        tr.querySelector(".state-msg").textContent = r.message;
+      });
+    } catch (e) { /* сеть моргнула — следующая попытка */ }
+    if (detectRunning() || anyBusy()) setTimeout(tick, 3000);
+  }
+  tick();
+})();
+</script>
+{% endblock %}

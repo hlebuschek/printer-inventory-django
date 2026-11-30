@@ -114,4 +114,23 @@ urlpatterns = [
     path("netscan/device/<int:pk>/move-ip/", views.netscan_device_move_ip, name="netscan_device_move_ip"),
     path("netscan/device/<int:pk>/glpi-push/", views.netscan_device_glpi_push, name="netscan_device_glpi_push"),
     path("netscan/device/<int:pk>/ignore/", views.netscan_device_toggle_ignore, name="netscan_device_ignore"),
+    # ═══════════════════════════════════════════════════════════════
+    # ЗАВИСШИЙ SNMP: ПЕРЕЗАГРУЗКА ЧЕРЕЗ ВЕБ
+    # ═══════════════════════════════════════════════════════════════
+    path("reboot/", views.hung_list, name="reboot_hung_list"),
+    path("reboot/status/", views.hung_status, name="reboot_hung_status"),
+    path("reboot/detect/", views.hung_detect_now, name="reboot_detect_now"),
+    path("reboot/schedule-all/", views.hung_schedule_all, name="reboot_schedule_all"),
+    path("reboot/export/", views.hung_export, name="reboot_export"),
+    path("reboot/<int:pk>/schedule/", views.hung_schedule, name="reboot_schedule"),
+    path("reboot/<int:pk>/cancel/", views.hung_cancel, name="reboot_cancel"),
+    path("reboot/printer/<int:printer_id>/now/", views.printer_reboot_now, name="reboot_printer_now"),
+    path("reboot/printer/<int:printer_id>/progress/", views.printer_reboot_progress, name="reboot_printer_progress"),
+    path("reboot/printer/<int:printer_id>/credential/", views.printer_credential, name="reboot_printer_credential"),
+    path("reboot/scenarios/", views.scenario_list, name="reboot_scenario_list"),
+    path("reboot/scenarios/add/", views.scenario_edit, name="reboot_scenario_add"),
+    path("reboot/scenarios/<int:pk>/", views.scenario_edit, name="reboot_scenario_edit"),
+    path("reboot/scenarios/<int:pk>/delete/", views.scenario_delete, name="reboot_scenario_delete"),
+    path("reboot/scenarios/printers/", views.scenario_printers, name="reboot_scenario_printers"),
+    path("reboot/scenarios/preview/", views.scenario_preview, name="reboot_scenario_preview"),
 ]
