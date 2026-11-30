@@ -720,7 +720,9 @@ class RebootScenario(models.Model):
         "Протокол", max_length=5, default="http", choices=[("http", "HTTP"), ("https", "HTTPS")]
     )
     start_path = models.CharField("Стартовая страница", max_length=500, default="/")
-    actions = models.JSONField("Шаги", default=list, blank=True)
+    # Заход 1: вход и сверка серийника (+ MAC), ничего не нажимает. Заход 2 (actions) — только после него.
+    identify_actions = models.JSONField("Шаги опознания", default=list, blank=True)
+    actions = models.JSONField("Шаги перезагрузки", default=list, blank=True)
     default_username = models.CharField(
         "Логин по умолчанию", max_length=100, blank=True, help_text="Если у аппарата нет своей учётки"
     )
@@ -852,7 +854,7 @@ class PrinterRebootLog(models.Model):
     RESULT_CHOICES = [
         (SENT, "Команда перезагрузки отправлена"),
         (ERROR, "Ошибка сценария"),
-        (SERIAL_MISMATCH, "Серийник не совпал — не перезагружали"),
+        (SERIAL_MISMATCH, "Серийник или MAC не совпал — не перезагружали"),
         (SKIPPED, "Пропущено"),
     ]
     NIGHT = "night"

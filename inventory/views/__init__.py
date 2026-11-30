@@ -58,7 +58,9 @@ from .reboot_views import (
     printer_reboot_progress,
     scenario_delete,
     scenario_edit,
+    scenario_import,
     scenario_list,
+    scenario_live,
     scenario_preview,
     scenario_printers,
 )
@@ -196,4 +198,6 @@ __all__ = [
     "scenario_delete",
     "scenario_printers",
     "scenario_preview",
+    "scenario_import",
+    "scenario_live",
 ]

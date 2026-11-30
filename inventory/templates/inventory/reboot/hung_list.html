@@ -85,7 +85,7 @@
             <td>
               {% if r.steps_log %}
               <details class="small"><summary>{{ r.steps_log|length }}</summary>
-                {% for s in r.steps_log %}<div class="{% if not s.ok %}text-danger{% endif %}">{{ s.n|default:"" }}. {{ s.text }}</div>{% endfor %}
+                {% for s in r.steps_log %}<div class="{% if not s.ok %}text-danger{% endif %}">{% if s.pass %}<span class="text-muted">[{{ s.pass }}]</span> {% endif %}{{ s.n|default:"" }}. {{ s.text }}</div>{% endfor %}
               </details>
               {% endif %}
             </td>
