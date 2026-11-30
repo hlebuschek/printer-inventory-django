@@ -27,12 +27,15 @@ from ..services_reboot import (
     reboot_blockers,
     resolve_credentials,
     run_scenario,
+    scenario_errors,
     schedule,
     schedule_all,
     set_detect_progress,
-    validate_actions,
+    validate_scenario,
     window_text,
 )
+from .. import services_reboot_live as live
+from ..services_reboot_recorder import convert as convert_recording
 
 PERM = "inventory.manage_printer_reboot"
 
@@ -79,7 +82,7 @@ def _rows(tab):
         hp.scenario = scenario
         hp.cred_source = resolve_credentials(hp.printer, scenario)[2]
         hp.cred_label = CRED_LABELS[hp.cred_source]
-        hp.needs_cred = bool(scenario and needs_credentials(scenario.actions))
+        hp.needs_cred = bool(scenario and needs_credentials((scenario.identify_actions or []) + scenario.actions))
     return rows
 
 
@@ -297,7 +300,7 @@ def scenario_list(request):
         .annotate(n=Count("id"))
     )
     for s in scenarios:
-        s.errors = validate_actions(s.actions)
+        s.errors = scenario_errors(s)
         s.printers_total = printers.get(s.device_model_id, 0)
         s.hung_total = hung.get(s.device_model_id, 0)
     # Модели, которые зависают, а сценария нет — подсказка, с чего начать
@@ -326,7 +329,7 @@ def scenario_edit(request, pk=None):
             scenario = form.save(commit=False)
             scenario.updated_by = request.user
             scenario.save()
-            errors = validate_actions(scenario.actions)
+            errors = scenario_errors(scenario)
             if errors:
                 messages.warning(request, "Сохранено, но перезагружать по нему пока нельзя: " + "; ".join(errors))
             else:
@@ -346,6 +349,18 @@ def scenario_edit(request, pk=None):
             "scenario": instance,
             "action_types": ACTION_TYPES,
             "action_types_json": json.dumps(ACTION_TYPES, ensure_ascii=False),
+            # производитель — для поиска модели (в подписи он не повторяется, если уже есть в названии)
+            "model_makers_json": json.dumps(
+                dict(DeviceModel.objects.values_list("id", "manufacturer__name")), ensure_ascii=False
+            ),
+            "chains": [
+                ("identify", "Заход 1 — опознание", "Вход и сверка серийника (и MAC). Ничего не нажимает."),
+                (
+                    "reboot",
+                    "Заход 2 — перезагрузка",
+                    "Новый вход и кнопка перезапуска. Выполняется, только если заход 1 опознал аппарат.",
+                ),
+            ],
             "has_default_password": bool(instance and instance.default_password_enc),
         },
     )
@@ -388,6 +403,7 @@ def scenario_printers(request):
                 "id": p.id,
                 "ip": p.ip_address,
                 "serial": p.serial_number,
+                "mac": p.mac_address or "",
                 "org": p.organization.name if p.organization_id else "",
                 "username": cred.username if cred else "",
                 "has_password": bool(cred and cred.password_enc),
@@ -397,32 +413,113 @@ def scenario_printers(request):
     return JsonResponse({"printers": out})
 
 
-@login_required
-@permission_required(PERM, raise_exception=True)
-@require_POST
-def scenario_preview(request):
-    """
-    Прогон сценария без перезагрузки: шаги, помеченные «перезагрузка», не выполняются.
-    Шаги берутся из редактора (ещё не сохранённые), учётка — аппарата или по умолчанию из сценария.
-    """
-    data = json.loads(request.body or "{}")
+def _preview_target(request, data):
+    """Аппарат, учётка и данные сценария из редактора (ещё не сохранённые)."""
     printer = get_object_or_404(Printer, pk=data.get("printer_id"))
     scenario = RebootScenario.objects.filter(pk=data.get("scenario_id")).first() if data.get("scenario_id") else None
     username, password, _ = resolve_credentials(printer, scenario)
     if data.get("default_username") and not username:
         username, password = data["default_username"], data.get("default_password") or ""
-    actions = data.get("actions") or []
-    if not isinstance(actions, list):
-        return JsonResponse({"error": "шаги сценария не разобрать"}, status=400)
+    identify, actions = data.get("identify_actions") or [], data.get("actions") or []
+    if not isinstance(identify, list) or not isinstance(actions, list):
+        raise ValueError("шаги сценария не разобрать")
+    scenario_data = {
+        "protocol": data.get("protocol") or "http",
+        "start_path": data.get("start_path") or "/",
+        "identify_actions": identify,
+        "actions": actions,
+    }
+    return printer, username, password, scenario_data
+
+
+def _json_body(request):
+    try:
+        return json.loads(request.body or "{}")
+    except ValueError:
+        return {}
+
+
+@login_required
+@permission_required(PERM, raise_exception=True)
+@require_POST
+def scenario_preview(request):
+    """
+    Прогон одного захода без перезагрузки: chain="identify" — опознание, "reboot" — шаги перезагрузки
+    до первого помеченного «перезагрузка». Учётка — аппарата или по умолчанию из сценария.
+    """
+    data = _json_body(request)
+    try:
+        printer, username, password, scenario_data = _preview_target(request, data)
+    except ValueError as e:
+        return JsonResponse({"error": str(e)}, status=400)
     upto = data.get("upto")
     res = run_scenario(
         printer,
-        {"protocol": data.get("protocol") or "http", "start_path": data.get("start_path") or "/", "actions": actions},
+        scenario_data,
         username,
         password,
         mode="preview",
         upto=int(upto) if upto else None,
+        chain="identify" if data.get("chain") == "identify" else "reboot",
     )
-    res["validation"] = validate_actions(actions)
+    res["validation"] = validate_scenario(scenario_data["identify_actions"], scenario_data["actions"])
     res["username"] = username
     return JsonResponse(res)
+
+
+@login_required
+@permission_required(PERM, raise_exception=True)
+@require_POST
+def scenario_import(request):
+    """Запись Chrome DevTools Recorder (JSON) -> шаги сценария. Ничего не сохраняет."""
+    upload = request.FILES.get("file")
+    if not upload or upload.size > 2 * 1024 * 1024:
+        return JsonResponse({"error": "нужен JSON-файл записи до 2 МБ"}, status=400)
+    try:
+        recording = json.loads(upload.read().decode("utf-8-sig"))
+        out = convert_recording(recording, chain="identify" if request.POST.get("chain") == "identify" else "reboot")
+    except (ValueError, UnicodeDecodeError, AttributeError) as e:
+        return JsonResponse({"error": f"не удалось разобрать запись: {e}"}, status=400)
+    return JsonResponse(out)
+
+
+@login_required
+@permission_required(PERM, raise_exception=True)
+@require_POST
+def scenario_live(request):
+    """
+    Запись сценария кликами по скриншоту. op: start | act | alert | nav | stop.
+    Сессия Selenium живёт в процессе веб-сервера между запросами (см. services_reboot_live).
+    """
+    from ..web_parser import short_error
+
+    data = _json_body(request)
+    op = data.get("op")
+    try:
+        if op == "start":
+            printer, username, password, scenario_data = _preview_target(request, data)
+            sess = live.start(
+                request.user.id, printer, scenario_data, username, password, data.get("chain") or "reboot"
+            )
+            return JsonResponse({"ok": True, "sid": sess.id, "username": username, **live.snapshot(sess)})
+        sess = live.get(data.get("sid") or "", request.user.id)
+        if op == "stop":
+            live.stop(data.get("sid") or "", request.user.id)
+            return JsonResponse({"ok": True})
+        if sess is None:
+            return JsonResponse({"error": "сессия записи закрыта (10 минут без действий) — начните заново"}, status=410)
+        if op == "act":
+            res = live.act(
+                sess, data.get("mode") or "click", float(data["x"]), float(data["y"]), data.get("text") or ""
+            )
+        elif op == "alert":
+            res = live.answer_alert(sess, bool(data.get("accept")))
+        elif op == "nav":
+            res = live.navigate(sess, data.get("action") or "", data.get("start_path") or "/")
+        else:
+            return JsonResponse({"error": f"неизвестная операция {op}"}, status=400)
+        return JsonResponse(res)
+    except (ValueError, KeyError) as e:
+        return JsonResponse({"error": str(e)}, status=400)
+    except Exception as e:
+        return JsonResponse({"error": short_error(e)}, status=502)

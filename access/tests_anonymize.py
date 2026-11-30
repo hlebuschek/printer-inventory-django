@@ -117,6 +117,14 @@ class SqlFunctionTests(TestCase):
         self.assertNotIn("Ромашка", out)
         self.assertIn('"month": "2026-10-01"', out)
 
+    def test_usernames_in_text_as_whole_words(self):
+        user = self.q("SELECT anon.m('user', 'sosninao')")
+        self.q("SELECT anon.m('user', 'admin')")
+        out = self.q("SELECT anon.scrub('Сканирование сети, вручную (sosninao): 10.0.238.17; administrator')")
+        self.assertIn(f"вручную ({user})", out)
+        self.assertNotIn("sosninao", out)
+        self.assertIn("administrator", out)  # не слово «admin» — не трогаем
+
     def test_strip_values_json_and_nested(self):
         plain = '[{"type": "send_keys", "selector": "#pw", "value": "Secr3t\\"x"}]'
         self.assertNotIn("Secr3t", self.q("SELECT anon.strip_values(%s::jsonb::text)::jsonb::text", plain))

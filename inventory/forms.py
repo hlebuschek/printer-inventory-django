@@ -1,5 +1,6 @@
 import json
 import logging
+import re
 
 from django import forms
 
@@ -238,10 +239,25 @@ class ScanNetworkForm(forms.ModelForm):
         return value
 
 
+def model_label(model) -> str:
+    """
+    Название модели без повтора производителя: «Kyocera ECOSYS M2040dn», а не «KYOCERA Corporation Kyocera ...».
+    Производитель добавляется, только если его нет в названии ни словом, ни аббревиатурой (Hewlett-Packard → HP).
+    """
+    maker = model.manufacturer.name if model.manufacturer_id else ""
+    name_l = model.name.lower()
+    words = re.split(r"[\s-]+", maker.strip())
+    initials = "".join(w[0] for w in words if w).lower()
+    if not maker or (words[0] and words[0].lower() in name_l) or (len(initials) > 1 and name_l.startswith(initials)):
+        return model.name
+    return f"{maker} {model.name}"
+
+
 class RebootScenarioForm(forms.ModelForm):
     """Сценарий перезагрузки модели. Шаги приходят JSON-ом из конструктора; пароль — только на запись."""
 
     actions_json = forms.CharField(widget=forms.HiddenInput(), required=False)
+    identify_json = forms.CharField(widget=forms.HiddenInput(), required=False)
     default_password = forms.CharField(
         label="Пароль по умолчанию",
         required=False,
@@ -268,7 +284,9 @@ class RebootScenarioForm(forms.ModelForm):
         self.fields["device_model"].queryset = DeviceModel.objects.select_related("manufacturer").order_by(
             "manufacturer__name", "name"
         )
+        self.fields["device_model"].label_from_instance = model_label
         self.fields["actions_json"].initial = json.dumps(self.instance.actions or [], ensure_ascii=False)
+        self.fields["identify_json"].initial = json.dumps(self.instance.identify_actions or [], ensure_ascii=False)
         for field in self.fields.values():
             if isinstance(field.widget, forms.HiddenInput):
                 continue
@@ -284,7 +302,13 @@ class RebootScenarioForm(forms.ModelForm):
         return path
 
     def clean_actions_json(self):
-        raw = self.cleaned_data.get("actions_json") or "[]"
+        return self._steps("actions_json")
+
+    def clean_identify_json(self):
+        return self._steps("identify_json")
+
+    def _steps(self, field):
+        raw = self.cleaned_data.get(field) or "[]"
         try:
             actions = json.loads(raw)
         except ValueError:
@@ -296,6 +320,7 @@ class RebootScenarioForm(forms.ModelForm):
     def save(self, commit=True):
         instance = super().save(commit=False)
         instance.actions = self.cleaned_data["actions_json"]
+        instance.identify_actions = self.cleaned_data["identify_json"]
         if self.cleaned_data.get("clear_default_password"):
             instance.set_default_password("")
         elif self.cleaned_data.get("default_password"):

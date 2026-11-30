@@ -1,5 +1,6 @@
 """Зависший SNMP: поиск, планирование, сценарий перезагрузки, проверка результата, страницы."""
 
+import json
 from datetime import timedelta
 from unittest.mock import MagicMock, patch
 
@@ -35,6 +36,8 @@ GOOD_STEPS = [
     {"type": "check_serial", "xpath": "//td[@id='sn']"},
     {"type": "click", "selector": "//button[@id='restart']", "reboot": True},
 ]
+
+IDENTIFY_STEPS = GOOD_STEPS[:4] + [{"type": "check_mac", "xpath": "//td[@id='mac']"}]
 
 _ip = [10]
 
@@ -191,15 +194,28 @@ class HttpCheckTests(TestCase):
 
 
 class ScenarioRulesTests(BaseCase):
-    def test_validate_actions(self):
-        self.assertEqual(svc.validate_actions(GOOD_STEPS), [])
-        self.assertIn("нет шагов", svc.validate_actions([]))
+    def test_validate_single_chain(self):
+        v = svc.validate_scenario
+        self.assertEqual(v([], GOOD_STEPS), [])
+        self.assertIn("нет шагов перезагрузки", v([], []))
         no_check = [s for s in GOOD_STEPS if s["type"] != "check_serial"]
-        self.assertTrue(any("Сверить серийник" in e for e in svc.validate_actions(no_check)))
+        self.assertTrue(any("Опознание" in e for e in v([], no_check)))
         check_after = [GOOD_STEPS[4], GOOD_STEPS[3]]
-        self.assertTrue(any("Сверить серийник" in e for e in svc.validate_actions(check_after)))
-        no_reboot = GOOD_STEPS[:4]
-        self.assertTrue(any("перезагрузка" in e for e in svc.validate_actions(no_reboot)))
+        self.assertTrue(any("Опознание" in e for e in v([], check_after)))
+        self.assertTrue(any("перезагрузка" in e for e in v([], GOOD_STEPS[:4])))
+
+    def test_validate_two_passes(self):
+        v = svc.validate_scenario
+        login = GOOD_STEPS[:3]
+        self.assertEqual(v(IDENTIFY_STEPS, login + [GOOD_STEPS[4]]), [])
+        self.assertTrue(any("«Сверить серийник»" in e for e in v(login, login + [GOOD_STEPS[4]])))
+        self.assertTrue(any("опознании не должно" in e for e in v(IDENTIFY_STEPS + [GOOD_STEPS[4]], GOOD_STEPS)))
+        self.assertTrue(any("клавиша" in e for e in v(IDENTIFY_STEPS, [{"type": "key", "key": "F5"}, GOOD_STEPS[4]])))
+
+    def test_macs_in(self):
+        self.assertEqual(
+            svc.macs_in("MAC: 00-17-C8-AB-CD-EF / 0017c8abcdf0"), ["00:17:C8:AB:CD:EF", "00:17:C8:AB:CD:F0"]
+        )
 
     def test_credentials_are_encrypted_and_printer_wins(self):
         p = make_printer(model=self.model)
@@ -279,14 +295,20 @@ class FakeDriver:
         self.quit_called = True
 
 
+@patch("inventory.services_reboot.unreachable", return_value="")
 @patch("inventory.services_reboot.time.sleep")
 @patch("inventory.services_reboot._wait_ready")
 class RunScenarioTests(BaseCase):
-    def run_with(self, page, mode="reboot"):
-        p = make_printer(serial="KYO12345")
+    def run_with(self, page, mode="reboot", identify=None, mac=None, chain="reboot"):
+        p = make_printer(serial="KYO12345", mac_address=mac)
         clicks = []
+        self.drivers = []
 
-        def fake_element(driver, selector, clickable=False):
+        def factory():
+            self.drivers.append(FakeDriver(page))
+            return self.drivers[-1]
+
+        def fake_element(driver, selector, clickable=False, alt=()):
             el = MagicMock()
             el.click.side_effect = lambda: clicks.append({"type": "click", "selector": selector})
             el.send_keys.side_effect = lambda v: clicks.append({"type": "send_keys", "selector": selector, "value": v})
@@ -295,11 +317,17 @@ class RunScenarioTests(BaseCase):
         with patch("inventory.services_reboot._element", side_effect=fake_element):
             res = svc.run_scenario(
                 p,
-                {"protocol": "http", "start_path": "/", "actions": GOOD_STEPS},
+                {
+                    "protocol": "http",
+                    "start_path": "/",
+                    "identify_actions": identify or [],
+                    "actions": GOOD_STEPS[:3] + [GOOD_STEPS[4]] if identify else GOOD_STEPS,
+                },
                 "Admin",
                 "pw",
                 mode=mode,
-                driver_factory=lambda: FakeDriver(page),
+                driver_factory=factory,
+                chain=chain,
             )
         return res, clicks
 
@@ -329,6 +357,44 @@ class RunScenarioTests(BaseCase):
         self.assertNotIn("//button[@id='restart']", [c.get("selector") for c in clicks])
         self.assertEqual(res["screenshot"], "PNG")
         self.assertEqual(res["elements"][0]["text"], "Restart")
+
+    def test_two_passes_use_separate_sessions(self, *_):
+        page = "<html><td id='sn'>KYO12345</td><td id='mac'>00:17:c8:ab:cd:ef</td></html>"
+        res, clicks = self.run_with(page, identify=IDENTIFY_STEPS, mac="00:17:C8:AB:CD:EF")
+        self.assertTrue(res["serial_ok"])
+        self.assertTrue(res["mac_ok"])
+        self.assertTrue(res["reboot_sent"])
+        self.assertEqual(len(self.drivers), 2)
+        self.assertTrue(all(d.quit_called for d in self.drivers))
+        self.assertEqual([s["pass"] for s in res["steps"]][:1], ["опознание"])
+        self.assertEqual(res["steps"][-1]["pass"], "перезагрузка")
+
+    def test_mac_mismatch_stops_before_reboot_pass(self, *_):
+        page = "<html><td id='sn'>KYO12345</td><td id='mac'>00:17:C8:00:00:01</td></html>"
+        res, clicks = self.run_with(page, identify=IDENTIFY_STEPS, mac="00:17:C8:AB:CD:EF")
+        self.assertIs(res["mac_ok"], False)
+        self.assertFalse(res["reboot_sent"])
+        self.assertEqual(len(self.drivers), 1)
+        self.assertIn("MAC", res["error"])
+        self.assertNotIn("//button[@id='restart']", [c.get("selector") for c in clicks])
+
+    def test_mac_step_skipped_when_card_has_no_mac(self, *_):
+        res, _ = self.run_with("<html><td id='sn'>KYO12345</td></html>", identify=IDENTIFY_STEPS)
+        self.assertIsNone(res["mac_ok"])
+        self.assertTrue(res["reboot_sent"])
+
+    def test_identify_without_serial_never_starts_reboot_pass(self, *_):
+        res, clicks = self.run_with("<html><title>404 Page Not Found</title></html>", identify=IDENTIFY_STEPS)
+        self.assertFalse(res["reboot_sent"])
+        self.assertEqual(len(self.drivers), 1)
+        self.assertIn("404", res["error"])
+
+    def test_preview_identify_chain(self, *_):
+        page = "<html><td id='sn'>KYO12345</td><td id='mac'>00:17:C8:AB:CD:EF</td></html>"
+        res, clicks = self.run_with(page, mode="preview", identify=IDENTIFY_STEPS, chain="identify")
+        self.assertTrue(res["serial_ok"])
+        self.assertFalse(res["reboot_sent"])
+        self.assertEqual(len(self.drivers), 1)
 
 
 class RebootFlowTests(BaseCase):
@@ -469,3 +535,73 @@ class ViewTests(BaseCase):
         )
         resp = self.client.get(reverse("inventory:reboot_scenario_printers") + f"?model={self.model.pk}")
         self.assertEqual(resp.json()["printers"][0]["id"], self.printer.id)
+
+
+class RecorderImportTests(TestCase):
+    RECORDING = {
+        "title": "kyocera",
+        "steps": [
+            {"type": "setViewport", "width": 1280, "height": 900},
+            {"type": "navigate", "url": "http://10.0.0.5/startwlm/Start_Wlm.htm"},
+            {"type": "click", "target": "main", "selectors": [["aria/User Name"], ["#user"]], "frame": [1]},
+            {"type": "change", "value": "Admin", "selectors": [["aria/User Name"], ["#user"]], "frame": [1]},
+            {
+                "type": "change",
+                "value": "s3cret",
+                "selectors": [['pierce/input[name="pass"]'], ['xpath///*[@name="pass"]']],
+                "frame": [1],
+            },
+            {"type": "keyDown", "key": "Enter", "frame": [1]},
+            {"type": "keyUp", "key": "Enter", "frame": [1]},
+            {"type": "click", "selectors": [["text/Restart Device"], ["xpath//html/body/div[2]/button"]]},
+        ],
+    }
+
+    def test_convert_reboot_chain(self):
+        from inventory.services_reboot_recorder import convert
+
+        out = convert(self.RECORDING)
+        steps = out["steps"]
+        self.assertEqual(out["start_path"], "/startwlm/Start_Wlm.htm")
+        self.assertEqual([s["type"] for s in steps][:2], ["switch_frame", "switch_frame"])
+        self.assertEqual(steps[1]["selector"], "index:1")
+        inputs = [s for s in steps if s["type"] == "send_keys"]
+        self.assertEqual([s["value"] for s in inputs], ["{username}", "{password}"])
+        self.assertEqual(inputs[0]["selector"], '//*[@id="user"]')
+        self.assertEqual(inputs[1]["selector"], '//*[@name="pass"]')
+        self.assertNotIn("s3cret", json.dumps(steps))
+        self.assertIn({"type": "key", "key": "Enter", "wait": 1}, steps)
+        # клик по полю перед вводом выброшен, выход из фрейма перед кнопкой — есть
+        self.assertEqual(sum(1 for s in steps if s["type"] == "click"), 1)
+        self.assertEqual(steps[-2], {"type": "switch_frame", "selector": "default", "wait": 0.5})
+        self.assertTrue(steps[-1]["reboot"])
+        self.assertTrue(steps[-1]["selector"].startswith("//*[normalize-space(.)="))
+        self.assertIn("/html/body/div[2]/button", steps[-1]["alt"])
+        self.assertEqual(svc.validate_scenario([{"type": "check_serial", "xpath": "//x"}], steps), [])
+
+    def test_not_a_recording(self):
+        from inventory.services_reboot_recorder import convert
+
+        with self.assertRaises(ValueError):
+            convert({"foo": 1})
+
+
+class LiveRecorderRulesTests(TestCase):
+    def test_dangerous_buttons(self):
+        from inventory.services_reboot_live import is_dangerous
+
+        for text in ["Initialize (Factory Reset)", "Сброс настроек", "Reset", "Delete Job", "Восстановить заводские"]:
+            self.assertTrue(is_dangerous(text), text)
+        for text in ["Device Information", "Reset / Restart", "Restart Device", "Перезагрузка", "Login", ""]:
+            self.assertFalse(is_dangerous(text), text)
+
+    def test_unreachable_port_fails_fast(self):
+        from inventory.services_reboot import run_scenario, unreachable
+
+        p = Printer(ip_address="10.0.0.1", serial_number="X")
+        with patch("socket.create_connection", side_effect=ConnectionRefusedError(61, "Connection refused")):
+            self.assertIn("не отвечает по http (порт 80", unreachable(p, "http"))
+            factory = MagicMock()
+            res = run_scenario(p, {"actions": []}, mode="preview", driver_factory=factory)
+        self.assertIn("не отвечает", res["error"])
+        factory.assert_not_called()  # браузер даже не запускали

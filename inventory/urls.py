@@ -133,4 +133,6 @@ urlpatterns = [
     path("reboot/scenarios/<int:pk>/delete/", views.scenario_delete, name="reboot_scenario_delete"),
     path("reboot/scenarios/printers/", views.scenario_printers, name="reboot_scenario_printers"),
     path("reboot/scenarios/preview/", views.scenario_preview, name="reboot_scenario_preview"),
+    path("reboot/scenarios/import/", views.scenario_import, name="reboot_scenario_import"),
+    path("reboot/scenarios/live/", views.scenario_live, name="reboot_scenario_live"),
 ]

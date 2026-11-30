@@ -55,7 +55,10 @@ ACTION_TYPES = {
     "accept_alert": "Подтвердить диалог",
     "switch_frame": "Перейти во фрейм",
     "check_serial": "Сверить серийник",
+    "check_mac": "Сверить MAC",
+    "key": "Нажать клавишу",
 }
+KEYS = {"Enter": "ENTER", "Tab": "TAB", "Escape": "ESCAPE", "Space": "SPACE"}
 # Шаг, помеченный reboot=True, отправляет перезагрузку: в тесте не выполняется
 REBOOT_STEP_TYPES = {"click", "accept_alert", "send_keys"}
 
@@ -253,37 +256,58 @@ def resolve_credentials(printer: Printer, scenario: Optional[RebootScenario]) ->
     return "", "", ""
 
 
-def validate_actions(actions) -> List[str]:
-    """Ошибки сценария; пустой список — сценарий можно выполнять."""
-    if not isinstance(actions, list) or not actions:
-        return ["нет шагов"]
+def _step_errors(actions, label: str) -> List[str]:
     errors = []
-    first_reboot = None
-    first_check = None
     for i, a in enumerate(actions, 1):
         kind = a.get("type") if isinstance(a, dict) else None
         if kind not in ACTION_TYPES:
-            errors.append(f"шаг {i}: неизвестный тип «{kind}»")
+            errors.append(f"{label}, шаг {i}: неизвестный тип «{kind}»")
             continue
         if kind in ("click", "send_keys") and not a.get("selector"):
-            errors.append(f"шаг {i}: не указан селектор")
+            errors.append(f"{label}, шаг {i}: не указан селектор")
         if kind == "open" and not str(a.get("path", "")).startswith("/"):
-            errors.append(f"шаг {i}: путь страницы должен начинаться с /")
-        if kind == "check_serial":
-            if not a.get("xpath"):
-                errors.append(f"шаг {i}: не указан XPath серийника")
-            if first_check is None:
-                first_check = i
-        if a.get("reboot"):
-            if kind not in REBOOT_STEP_TYPES:
-                errors.append(f"шаг {i}: перезагрузкой можно пометить только клик, ввод или подтверждение диалога")
-            if first_reboot is None:
-                first_reboot = i
-    if first_reboot is None:
-        errors.append("ни один шаг не помечен как «перезагрузка»")
-    if first_check is None or (first_reboot is not None and first_check > first_reboot):
-        errors.append("до шагов перезагрузки нужен шаг «Сверить серийник»")
+            errors.append(f"{label}, шаг {i}: путь страницы должен начинаться с /")
+        if kind in ("check_serial", "check_mac") and not a.get("xpath"):
+            errors.append(f"{label}, шаг {i}: не указан XPath")
+        if kind == "key" and a.get("key") not in KEYS:
+            errors.append(f"{label}, шаг {i}: клавиша {a.get('key')!r} не поддерживается")
+        if a.get("reboot") and kind not in REBOOT_STEP_TYPES:
+            errors.append(f"{label}, шаг {i}: перезагрузкой можно пометить только клик, ввод или подтверждение диалога")
     return errors
+
+
+def validate_scenario(identify_actions, actions) -> List[str]:
+    """
+    Ошибки сценария; пустой список — можно выполнять.
+    Заход 1 «Опознание» (identify_actions) — вход и сверка серийника (+ MAC), без нажатий перезагрузки.
+    Заход 2 «Перезагрузка» (actions) — свой вход и шаги, помеченные reboot. Без захода 1
+    (старый формат одной цепочкой) сверка серийника обязана стоять до шагов перезагрузки.
+    """
+    identify_actions = identify_actions or []
+    if not isinstance(actions, list) or not actions:
+        return ["нет шагов перезагрузки"]
+    if not isinstance(identify_actions, list):
+        return ["шаги опознания не разобрать"]
+    errors = _step_errors(identify_actions, "опознание") + _step_errors(actions, "перезагрузка")
+    reboot_at = next((i for i, a in enumerate(actions) if isinstance(a, dict) and a.get("reboot")), None)
+    if reboot_at is None:
+        errors.append("ни один шаг перезагрузки не помечен как «перезагрузка»")
+    if any(isinstance(a, dict) and a.get("reboot") for a in identify_actions):
+        errors.append("в опознании не должно быть шагов перезагрузки")
+    if identify_actions:
+        if not any(a.get("type") == "check_serial" for a in identify_actions if isinstance(a, dict)):
+            errors.append("в опознании нужен шаг «Сверить серийник»")
+    else:
+        check_at = next(
+            (i for i, a in enumerate(actions) if isinstance(a, dict) and a.get("type") == "check_serial"), None
+        )
+        if check_at is None or (reboot_at is not None and check_at > reboot_at):
+            errors.append("нужен заход «Опознание» со сверкой серийника")
+    return errors
+
+
+def scenario_errors(scenario: RebootScenario) -> List[str]:
+    return validate_scenario(scenario.identify_actions, scenario.actions)
 
 
 def reboot_blockers(printer: Printer, hp: Optional[HungPrinter] = None, manual: bool = False) -> List[str]:
@@ -294,10 +318,13 @@ def reboot_blockers(printer: Printer, hp: Optional[HungPrinter] = None, manual: 
     if not scenario.is_active:
         return ["сценарий для модели выключен"]
     blockers = []
-    errors = validate_actions(scenario.actions)
+    errors = scenario_errors(scenario)
     if errors:
         blockers.append("сценарий не готов: " + "; ".join(errors))
-    if needs_credentials(scenario.actions) and not resolve_credentials(printer, scenario)[0]:
+    if (
+        needs_credentials((scenario.identify_actions or []) + scenario.actions)
+        and not resolve_credentials(printer, scenario)[0]
+    ):
         blockers.append("не задан логин/пароль веб-интерфейса")
     if not manual and hp and hp.last_reboot_at:
         interval = timedelta(hours=int(_setting("REBOOT_MIN_INTERVAL_HOURS", 72)))
@@ -469,7 +496,7 @@ def reboot_printer(printer_id: int, trigger: str = PrinterRebootLog.NIGHT, user_
     username, password, _ = resolve_credentials(printer, scenario)
     res = run_scenario(printer, scenario_data(scenario), username, password, mode="reboot")
 
-    if res["serial_ok"] is False:
+    if res["serial_ok"] is False or res.get("mac_ok") is False:
         return finish(PrinterRebootLog.SERIAL_MISMATCH, res["error"], HungPrinter.FAILED, res["steps"])
     if not res["reboot_sent"]:
         return finish(PrinterRebootLog.ERROR, res["error"] or "команда не отправлена", HungPrinter.FAILED, res["steps"])
@@ -521,12 +548,20 @@ def verify_after_reboot(printer_id: int, log_id: int) -> Dict:
 # ──────────────────────────────────────────────────────────────────────────────
 
 
-class SerialMismatch(Exception):
-    pass
+class IdentityMismatch(Exception):
+    """На странице другой серийник или MAC — это не тот аппарат."""
+
+
+SerialMismatch = IdentityMismatch
 
 
 def scenario_data(scenario: RebootScenario) -> Dict:
-    return {"protocol": scenario.protocol, "start_path": scenario.start_path, "actions": scenario.actions}
+    return {
+        "protocol": scenario.protocol,
+        "start_path": scenario.start_path,
+        "identify_actions": scenario.identify_actions or [],
+        "actions": scenario.actions,
+    }
 
 
 def _norm_serial(value: str) -> str:
@@ -536,6 +571,18 @@ def _norm_serial(value: str) -> str:
 def serial_matches(expected: str, text: str) -> bool:
     exp = _norm_serial(expected)
     return len(exp) >= 4 and exp in _norm_serial(text)
+
+
+_MAC_RE = re.compile(r"([0-9A-Fa-f]{2}[:-]?){5}[0-9A-Fa-f]{2}")
+
+
+def macs_in(text: str) -> List[str]:
+    """MAC-адреса в тексте в виде AA:BB:CC:DD:EE:FF (с : или - или без разделителей)."""
+    out = []
+    for m in _MAC_RE.finditer(str(text or "")):
+        raw = re.sub(r"[:-]", "", m.group(0)).upper()
+        out.append(":".join(raw[i : i + 2] for i in range(0, 12, 2)))
+    return out
 
 
 def _fill(value: str, username: str, password: str) -> str:
@@ -584,27 +631,59 @@ return {elements: out, frames: frames};
 """
 
 
-def _element(driver, selector: str, clickable: bool = False):
+def _element(driver, selector: str, clickable: bool = False, alt=()):
+    """Элемент по селектору; если не нашёлся — по запасным (запись Chrome Recorder хранит несколько)."""
+    from selenium.common.exceptions import TimeoutException
     from selenium.webdriver.support import expected_conditions as EC
     from selenium.webdriver.support.ui import WebDriverWait
 
     from .web_parser import get_selector_type
 
-    locator = (get_selector_type(selector), selector)
-    cond = EC.element_to_be_clickable(locator) if clickable else EC.presence_of_element_located(locator)
-    return WebDriverWait(driver, 15).until(cond)
+    candidates = [selector] + [a for a in (alt or []) if a and a != selector]
+    last = None
+    for n, sel in enumerate(candidates):
+        locator = (get_selector_type(sel), sel)
+        cond = EC.element_to_be_clickable(locator) if clickable else EC.presence_of_element_located(locator)
+        try:
+            return WebDriverWait(driver, 15 if n == 0 else 3).until(cond)
+        except TimeoutException as e:
+            last = e
+    raise last
+
+
+def _read_xpath(driver, step: Dict) -> str:
+    from lxml import html
+
+    from .web_parser import apply_regex_processing
+
+    found = html.fromstring(driver.page_source).xpath(step["xpath"])
+    if isinstance(found, list):
+        value = " ".join(f.text_content().strip() if hasattr(f, "text_content") else str(f) for f in found)
+    else:
+        value = str(found)
+    return apply_regex_processing(value, step.get("regex", ""), "").strip()
+
+
+def _page_title(driver) -> str:
+    from lxml import html
+
+    try:
+        return (html.fromstring(driver.page_source).findtext(".//title") or "").strip()[:80]
+    except Exception:
+        return ""
 
 
 def _do_step(driver, step: Dict, base_url: str, printer: Printer, username: str, password: str, res: Dict) -> str:
-    from lxml import html
+    from selenium.webdriver.common.keys import Keys
     from selenium.webdriver.support import expected_conditions as EC
     from selenium.webdriver.support.ui import WebDriverWait
 
-    from .web_parser import apply_regex_processing, get_selector_type
+    from .web_parser import get_selector_type
 
     kind = step.get("type")
     wait = float(step.get("wait") or 1)
     selector = step.get("selector", "")
+    alt = step.get("alt") or []
 
     if kind == "open":
         driver.get(base_url + step["path"])
@@ -614,17 +693,21 @@ def _do_step(driver, step: Dict, base_url: str, printer: Printer, username: str,
     # а при открытом confirm() Chromium на любой такой вызов закрывает диалог «Отмена» —
     # и шаг «Подтвердить диалог» уже нечего подтверждать (так ведёт себя Restart у Kyocera).
     if kind == "click":
-        _element(driver, selector, clickable=True).click()
+        _element(driver, selector, clickable=True, alt=alt).click()
         time.sleep(wait)
         return f"Клик: {selector}"
     if kind == "send_keys":
         raw = str(step.get("value", ""))
-        el = _element(driver, selector)
+        el = _element(driver, selector, alt=alt)
         el.clear()
         el.send_keys(_fill(raw, username, password))
         time.sleep(wait)
         shown = "***" if "{password}" in raw else raw.replace("{username}", username)
         return f"Ввод: {selector} = {shown}"
+    if kind == "key":
+        driver.switch_to.active_element.send_keys(getattr(Keys, KEYS[step["key"]]))
+        time.sleep(wait)
+        return f"Клавиша {step['key']}"
     if kind == "wait":
         time.sleep(wait)
         return f"Пауза {wait:g} с"
@@ -641,7 +724,9 @@ def _do_step(driver, step: Dict, base_url: str, printer: Printer, username: str,
         if selector == "parent":
             driver.switch_to.parent_frame()
             return "Перешли в родительский фрейм"
-        if re.fullmatch(r"[\w-]+", selector):
+        if selector.startswith("index:"):
+            driver.switch_to.frame(int(selector[6:]))  # порядковый номер фрейма (так пишет Chrome Recorder)
+        elif re.fullmatch(r"[\w-]+", selector):
             driver.switch_to.frame(selector)  # name или id фрейма
         else:
             driver.switch_to.frame(driver.find_element(get_selector_type(selector), selector))
@@ -649,24 +734,113 @@ def _do_step(driver, step: Dict, base_url: str, printer: Printer, username: str,
         return f"Перешли во фрейм {selector}"
     if kind == "check_serial":
         time.sleep(wait)
-        found = html.fromstring(driver.page_source).xpath(step["xpath"])
-        if isinstance(found, list):
-            value = " ".join(f.text_content().strip() if hasattr(f, "text_content") else str(f) for f in found)
-        else:
-            value = str(found)
-        value = apply_regex_processing(value, step.get("regex", ""), "")
-        if not value.strip():
+        value = _read_xpath(driver, step)
+        if not value:
             # Серийника нет вовсе — это не «чужой аппарат», а сломанная/другая страница (например 404 у Kyocera)
-            title = (html.fromstring(driver.page_source).findtext(".//title") or "").strip()
-            raise ValueError(f"на странице нет серийника по XPath{f' (страница: {title[:80]})' if title else ''}")
+            title = _page_title(driver)
+            raise ValueError(f"на странице нет серийника по XPath{f' (страница: {title})' if title else ''}")
         if not serial_matches(printer.serial_number, value):
-            raise SerialMismatch(
-                f"Серийник на странице «{value.strip()[:60] or 'не найден'}», "
-                f"в карточке {printer.serial_number} — не перезагружаем"
+            raise IdentityMismatch(
+                f"Серийник на странице «{value[:60]}», в карточке {printer.serial_number} — не перезагружаем"
             )
         res["serial_ok"] = True
-        return f"Серийник совпал: {value.strip()[:60]}"
+        return f"Серийник совпал: {value[:60]}"
+    if kind == "check_mac":
+        expected = macs_in(printer.mac_address or "")
+        if not expected:
+            return "MAC в карточке не заполнен — не сверяем"
+        time.sleep(wait)
+        value = _read_xpath(driver, step)
+        found = macs_in(value)
+        if not found:
+            title = _page_title(driver)
+            raise ValueError(f"на странице нет MAC по XPath{f' (страница: {title})' if title else ''}")
+        if expected[0] not in found:
+            res["mac_ok"] = False
+            raise IdentityMismatch(f"MAC на странице {', '.join(found)}, в карточке {expected[0]} — не перезагружаем")
+        res["mac_ok"] = True
+        return f"MAC совпал: {expected[0]}"
     raise ValueError(f"неизвестный тип шага {kind}")
+
+
+def unreachable(printer: Printer, protocol: str, timeout: float = 4) -> str:
+    """
+    Быстрая проверка порта веб-интерфейса до запуска браузера. Без неё недоступный аппарат держит
+    Selenium до таймаута загрузки страницы, а прогон в конструкторе выглядит зависшим.
+    Пустая строка — порт открыт.
+    """
+    import socket
+
+    port = 443 if protocol == "https" else 80
+    try:
+        with socket.create_connection((printer.ip_address, port), timeout=timeout):
+            return ""
+    except OSError as e:
+        reason = "таймаут" if isinstance(e, socket.timeout) else (e.strerror or str(e))
+        return f"Аппарат {printer.ip_address} не отвечает по {protocol} (порт {port}: {reason}) — он в сети?"
+
+
+def _open_driver(driver_factory, start_url: str, res: Dict, label: str):
+    from .web_parser import create_selenium_driver
+
+    driver = (driver_factory or create_selenium_driver)()
+    driver.get(start_url)
+    _wait_ready(driver)
+    res["steps"].append({"n": 0, "ok": True, "pass": label, "text": f"Открыта {start_url}"})
+    return driver
+
+
+def _quit(driver):
+    if driver:
+        try:
+            driver.quit()
+        except Exception:
+            pass
+
+
+def _run_chain(driver, steps, ctx: Dict, res: Dict, label: str, mode: str, upto, reboot_allowed) -> bool:
+    """Выполняет одну цепочку. False — остановились на ошибке/несовпадении (дальше не идём)."""
+    from .web_parser import short_error
+
+    reboot_idx = [i for i, a in enumerate(steps) if a.get("reboot")]
+    last_reboot = reboot_idx[-1] if reboot_idx else None
+    for i, step in enumerate(steps):
+        n = i + 1
+        if upto is not None and n > upto:
+            return True
+        is_reboot = bool(step.get("reboot"))
+        if mode == "preview" and is_reboot:
+            res["steps"].append(
+                {"n": n, "ok": True, "pass": label, "text": "Шаг перезагрузки — в тесте не выполняется"}
+            )
+            return True
+        if is_reboot and not reboot_allowed():
+            res["error"] = "Аппарат не опознан (серийник не сверен) — команду перезагрузки не отправляем"
+            res["steps"].append({"n": n, "ok": False, "pass": label, "text": res["error"]})
+            return False
+        try:
+            text = _do_step(driver, step, ctx["base_url"], ctx["printer"], ctx["username"], ctx["password"], res)
+            res["steps"].append({"n": n, "ok": True, "pass": label, "text": text})
+            if is_reboot and i == last_reboot:
+                res["reboot_sent"] = True
+        except IdentityMismatch as e:
+            if res["mac_ok"] is not False:
+                res["serial_ok"] = False
+            res["error"] = str(e)
+            res["steps"].append({"n": n, "ok": False, "pass": label, "text": str(e)})
+            return False
+        except Exception as e:
+            if res["reboot_sent"]:
+                # принтер уже уходит в перезагрузку — страница может не отвечать
+                res["steps"].append(
+                    {"n": n, "ok": True, "pass": label, "text": f"После команды перезагрузки: {short_error(e)}"}
+                )
+                return True
+            kind = ACTION_TYPES.get(step.get("type"), step.get("type"))
+            res["error"] = f"{label.capitalize()}, шаг {n} ({kind}): {short_error(e)}"
+            res["steps"].append({"n": n, "ok": False, "pass": label, "text": res["error"]})
+            return False
+    return True
 
 
 def run_scenario(
@@ -677,17 +851,21 @@ def run_scenario(
     mode: str = "reboot",
     upto: Optional[int] = None,
     driver_factory=None,
+    chain: str = "reboot",
 ) -> Dict:
     """
-    mode="reboot" — выполняет все шаги; шаги reboot=True только после успешной сверки серийника.
-    mode="preview" — для конструктора: останавливается перед первым шагом перезагрузки (или на шаге upto)
-    и возвращает скриншот, адрес и кликабельные элементы страницы.
+    mode="reboot" — заход 1 «Опознание» (вход, серийник, MAC) отдельной сессией браузера; только если
+    аппарат опознан — заход 2 «Перезагрузка» новой сессией. Без захода 1 (старый формат) серийник
+    сверяется в той же цепочке до шагов перезагрузки.
+    mode="preview" — для конструктора: одна цепочка chain ("identify" | "reboot"), без шагов перезагрузки,
+    со скриншотом, адресом и кликабельными элементами страницы.
     """
-    from .web_parser import create_selenium_driver, short_error, validate_printer_url
+    from .web_parser import short_error, validate_printer_url
 
     res = {
         "steps": [],
         "serial_ok": None,
+        "mac_ok": None,
         "reboot_sent": False,
         "error": "",
         "url": "",
@@ -697,6 +875,7 @@ def run_scenario(
         "alert": "",
         "html": "",
     }
+    identify = data.get("identify_actions") or []
     actions = data.get("actions") or []
     base_url = f"{data.get('protocol') or 'http'}://{printer.ip_address}"
     start_url = base_url + (data.get("start_path") or "/")
@@ -704,61 +883,41 @@ def run_scenario(
     if not ok:
         res["error"] = err
         return res
-
-    reboot_idx = [i for i, a in enumerate(actions) if a.get("reboot")]
-    last_reboot = reboot_idx[-1] if reboot_idx else None
+    ctx = {"base_url": base_url, "printer": printer, "username": username, "password": password}
+    res["error"] = unreachable(printer, data.get("protocol") or "http")
+    if res["error"]:
+        return res
 
     driver = None
     try:
-        driver = (driver_factory or create_selenium_driver)()
-        driver.get(start_url)
-        _wait_ready(driver)
-        res["steps"].append({"n": 0, "ok": True, "text": f"Открыта {start_url}"})
-
-        for i, step in enumerate(actions):
-            n = i + 1
-            if upto is not None and n > upto:
-                break
-            is_reboot = bool(step.get("reboot"))
-            if mode == "preview" and is_reboot:
-                res["steps"].append({"n": n, "ok": True, "text": "Шаг перезагрузки — в тесте не выполняется"})
-                break
-            if is_reboot and not res["serial_ok"]:
-                res["error"] = "Серийник не сверен — команду перезагрузки не отправляем"
-                res["steps"].append({"n": n, "ok": False, "text": res["error"]})
-                break
-            try:
-                text = _do_step(driver, step, base_url, printer, username, password, res)
-                res["steps"].append({"n": n, "ok": True, "text": text})
-                if is_reboot and i == last_reboot:
-                    res["reboot_sent"] = True
-            except SerialMismatch as e:
-                res["serial_ok"] = False
-                res["error"] = str(e)
-                res["steps"].append({"n": n, "ok": False, "text": str(e)})
-                break
-            except Exception as e:
-                if res["reboot_sent"]:
-                    # принтер уже уходит в перезагрузку — страница может не отвечать
-                    res["steps"].append({"n": n, "ok": True, "text": f"После команды перезагрузки: {short_error(e)}"})
-                    break
-                res["error"] = f"Шаг {n} ({ACTION_TYPES.get(step.get('type'), step.get('type'))}): {short_error(e)}"
-                res["steps"].append({"n": n, "ok": False, "text": res["error"]})
-                break
-
         if mode == "preview":
+            label = "опознание" if chain == "identify" else "перезагрузка"
+            driver = _open_driver(driver_factory, start_url, res, label)
+            _run_chain(driver, identify if chain == "identify" else actions, ctx, res, label, mode, upto, lambda: False)
             _collect_page(driver, res)
+            return res
+
+        if identify:
+            driver = _open_driver(driver_factory, start_url, res, "опознание")
+            done = _run_chain(driver, identify, ctx, res, "опознание", mode, None, lambda: False)
+            _quit(driver)
+            driver = None
+            if not done or not res["serial_ok"]:
+                res["error"] = res["error"] or "Аппарат не опознан: шаг «Сверить серийник» не выполнен"
+                return res
+            reboot_allowed = lambda: True  # noqa: E731
+        else:
+            reboot_allowed = lambda: bool(res["serial_ok"])  # noqa: E731
+
+        driver = _open_driver(driver_factory, start_url, res, "перезагрузка")
+        _run_chain(driver, actions, ctx, res, "перезагрузка", mode, None, reboot_allowed)
     except Exception as e:
         # недоступный аппарат — штатная ситуация, стектрейс Selenium в логе не нужен
         logger.warning(f"printer_reboot: сценарий {printer.ip_address}: {short_error(e)}")
         if not res["reboot_sent"]:
             res["error"] = res["error"] or short_error(e)
     finally:
-        if driver:
-            try:
-                driver.quit()
-            except Exception:
-                pass
+        _quit(driver)
     return res
 
 
