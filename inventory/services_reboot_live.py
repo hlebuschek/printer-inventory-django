@@ -28,9 +28,22 @@ DANGER_SOFT = re.compile(r"\breset\b|сброс|\bclear\b|очист", re.I)
 SAFE_RESTART = re.compile(r"restart|reboot|перезагр|перезапуск", re.I)
 
 
-def is_dangerous(text: str) -> bool:
+def danger_level(text: str) -> str:
+    """
+    "hard" — не нажимаем никогда (сброс к заводским, инициализация, удаление);
+    "soft" — «Сброс», «Reset», «Очистить»: у Kyocera так называется и вкладка, где лежит перезапуск,
+    поэтому нажимаем только после явного подтверждения пользователя; "" — обычная кнопка.
+    """
     text = text or ""
-    return bool(DANGER_HARD.search(text) or (DANGER_SOFT.search(text) and not SAFE_RESTART.search(text)))
+    if DANGER_HARD.search(text):
+        return "hard"
+    if DANGER_SOFT.search(text) and not SAFE_RESTART.search(text):
+        return "soft"
+    return ""
+
+
+def is_dangerous(text: str) -> bool:
+    return bool(danger_level(text))
 
 
 LIVE_MAX = 2
@@ -217,7 +230,7 @@ def _frame_steps(sess: "LiveSession", path: List[str]) -> List[Dict]:
     return steps
 
 
-def act(sess: "LiveSession", mode: str, x: float, y: float, text: str = "") -> Dict:
+def act(sess: "LiveSession", mode: str, x: float, y: float, text: str = "", force: bool = False) -> Dict:
     """
     mode: click | login | password | text | serial | mac | reboot.
     x, y — точка на скриншоте в пикселях изображения.
@@ -262,11 +275,21 @@ def act(sess: "LiveSession", mode: str, x: float, y: float, text: str = "") -> D
                 "«Кнопка перезагрузки (не нажимать)», она запишется без нажатия",
                 **snapshot(sess),
             }
-        if mode in ("click", "reboot") and is_dangerous(info["text"]):
+        level = danger_level(info["text"]) if mode in ("click", "reboot") else ""
+        if level == "hard":
             return {
                 "ok": False,
                 "steps": [],
                 "message": f"«{info['text'][:60]}» похоже на сброс/удаление настроек — не нажимаю и не записываю",
+                **snapshot(sess),
+            }
+        if level == "soft" and not force:
+            return {
+                "ok": False,
+                "confirm": True,
+                "steps": [],
+                "message": f"«{info['text'][:60]}» похоже на сброс. Если это вкладка или пункт меню (у Kyocera "
+                "перезапуск лежит во вкладке «Сброс»), подтвердите — нажму и запишу шаг",
                 **snapshot(sess),
             }
         if mode == "click":
