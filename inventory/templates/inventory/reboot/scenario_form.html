@@ -555,7 +555,12 @@
   }
   async function liveCall(body) {
     busy(true);
-    try { showLive(await post(LIVE_URL, {sid: live.sid, ...body})); }
+    try {
+      let r = await post(LIVE_URL, {sid: live.sid, ...body});
+      // «Сброс»/«Reset»: может быть вкладкой с перезапуском (Kyocera) — нажимаем только после подтверждения
+      if (r.confirm && confirm(r.message + "\n\nНажать?")) r = await post(LIVE_URL, {sid: live.sid, ...body, force: true});
+      showLive(r);
+    }
     catch (e) { liveMsg("Ошибка: " + e, "text-danger"); }
     finally { busy(false); }
   }

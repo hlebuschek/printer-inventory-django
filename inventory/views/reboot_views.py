@@ -510,7 +510,12 @@ def scenario_live(request):
             return JsonResponse({"error": "сессия записи закрыта (10 минут без действий) — начните заново"}, status=410)
         if op == "act":
             res = live.act(
-                sess, data.get("mode") or "click", float(data["x"]), float(data["y"]), data.get("text") or ""
+                sess,
+                data.get("mode") or "click",
+                float(data["x"]),
+                float(data["y"]),
+                data.get("text") or "",
+                force=bool(data.get("force")),
             )
         elif op == "alert":
             res = live.answer_alert(sess, bool(data.get("accept")))

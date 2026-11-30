@@ -781,21 +781,26 @@ def unreachable(printer: Printer, protocol: str, timeout: float = 4) -> str:
 
 
 def _open_driver(driver_factory, start_url: str, res: Dict, label: str):
+    from . import selenium_guard
     from .web_parser import create_selenium_driver
 
+    selenium_guard.kill_orphans()
     driver = (driver_factory or create_selenium_driver)()
-    driver.get(start_url)
-    _wait_ready(driver)
+    selenium_guard.track(driver)
+    try:
+        driver.get(start_url)
+        _wait_ready(driver)
+    except Exception:
+        _quit(driver)  # иначе браузер, не открывший страницу, остался бы жить: вызывающий его не получит
+        raise
     res["steps"].append({"n": 0, "ok": True, "pass": label, "text": f"Открыта {start_url}"})
     return driver
 
 
 def _quit(driver):
-    if driver:
-        try:
-            driver.quit()
-        except Exception:
-            pass
+    from . import selenium_guard
+
+    selenium_guard.quit_driver(driver)
 
 
 def _run_chain(driver, steps, ctx: Dict, res: Dict, label: str, mode: str, upto, reboot_allowed) -> bool:

@@ -1,7 +1,12 @@
 """Зависший SNMP: поиск, планирование, сценарий перезагрузки, проверка результата, страницы."""
 
 import json
+import os
+import subprocess
+import sys
+import tempfile
 from datetime import timedelta
+from unittest import skipUnless
 from unittest.mock import MagicMock, patch
 
 from django.contrib.auth.models import Permission, User
@@ -493,9 +498,10 @@ class ViewTests(BaseCase):
         self.assertContains(resp, "задать")  # учётки нет
 
         url = reverse("inventory:reboot_printer_credential", args=[self.printer.id])
-        resp = self.client.post(url, {"username": "Admin", "password": "pw"})
+        # пароль длинный: двухбуквенный «pw» случайно встречался в base64 шифротекста и тест иногда падал
+        resp = self.client.post(url, {"username": "Admin", "password": "Pa55word-Plain"})
         self.assertEqual(resp.json(), {"ok": True, "username": "Admin", "has_password": True})
-        self.assertNotIn("pw", PrinterWebCredential.objects.get(printer=self.printer).password_enc)
+        self.assertNotIn("Pa55word-Plain", PrinterWebCredential.objects.get(printer=self.printer).password_enc)
 
         hp = HungPrinter.objects.get(printer=self.printer)
         self.client.post(reverse("inventory:reboot_schedule", args=[hp.pk]))
@@ -592,6 +598,16 @@ class LiveRecorderRulesTests(TestCase):
 
         for text in ["Initialize (Factory Reset)", "Сброс настроек", "Reset", "Delete Job", "Восстановить заводские"]:
             self.assertTrue(is_dangerous(text), text)
+        from inventory.services_reboot_live import danger_level
+
+        self.assertEqual(danger_level("Инициализировать"), "hard")  # Kyocera: сброс настроек
+        self.assertEqual(danger_level("Перезапустить устройство"), "")
+        from inventory.services_reboot_live import SAFE_RESTART
+
+        self.assertTrue(SAFE_RESTART.search("Перезапустить устройство"))  # в режиме «Клик» не нажмётся
+        self.assertEqual(danger_level("Сброс"), "soft")  # вкладка Kyocera с перезапуском — с подтверждением
+        self.assertEqual(danger_level("Initialize (Factory Reset)"), "hard")
+        self.assertEqual(danger_level("Восстановить заводские настройки"), "hard")
         for text in ["Device Information", "Reset / Restart", "Restart Device", "Перезагрузка", "Login", ""]:
             self.assertFalse(is_dangerous(text), text)
 
@@ -605,3 +621,56 @@ class LiveRecorderRulesTests(TestCase):
             res = run_scenario(p, {"actions": []}, mode="preview", driver_factory=factory)
         self.assertIn("не отвечает", res["error"])
         factory.assert_not_called()  # браузер даже не запускали
+
+
+@skipUnless(os.name == "posix", "учёт процессов через ps — Linux/macOS")
+class SeleniumGuardTests(TestCase):
+    def setUp(self):
+        from inventory import selenium_guard
+
+        self.guard = selenium_guard
+        self.tmp = tempfile.mkdtemp()
+        patcher = patch.object(selenium_guard, "PIDS_FILE", os.path.join(self.tmp, "pids.json"))
+        patcher.start()
+        self.addCleanup(patcher.stop)
+
+    def spawn(self, *marker):
+        # процесс, похожий на браузер Selenium: в командной строке --headless
+        proc = subprocess.Popen([sys.executable, "-c", "import time; time.sleep(60)", *marker])
+        self.addCleanup(lambda: proc.poll() is None and proc.kill())
+        return proc
+
+    def driver_for(self, proc):
+        drv = MagicMock()
+        drv.service.process.pid = proc.pid
+        return drv
+
+    def test_orphan_of_dead_owner_is_killed(self):
+        browser = self.spawn("--headless")
+        dead = subprocess.Popen([sys.executable, "-c", "pass"])
+        dead.wait()
+        self.guard._save([{"owner": dead.pid, "driver": browser.pid, "pids": [browser.pid]}])
+        self.assertEqual(self.guard.kill_orphans(), 1)
+        browser.wait(timeout=5)
+        self.assertEqual(self.guard._load(), [])
+
+    def test_live_owner_and_foreign_process_are_kept(self):
+        mine = self.spawn("--headless")
+        self.guard.track(self.driver_for(mine))  # владелец — этот процесс, он жив
+        foreign = self.spawn("--not-a-browser")  # pid из старой записи достался чужому процессу
+        dead = subprocess.Popen([sys.executable, "-c", "pass"])
+        dead.wait()
+        records = self.guard._load() + [{"owner": dead.pid, "driver": foreign.pid, "pids": [foreign.pid]}]
+        self.guard._save(records)
+        self.assertEqual(self.guard.kill_orphans(), 0)
+        self.assertIsNone(mine.poll())
+        self.assertIsNone(foreign.poll())
+        self.assertEqual(len(self.guard._load()), 1)
+
+    def test_quit_driver_kills_leftovers_and_untracks(self):
+        browser = self.spawn("--headless")
+        drv = self.driver_for(browser)
+        self.guard.track(drv)
+        self.guard.quit_driver(drv)  # quit() у MagicMock ничего не закрывает — добивает guard
+        browser.wait(timeout=5)
+        self.assertEqual(self.guard._load(), [])
