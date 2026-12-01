@@ -24,7 +24,7 @@ from django.views.generic import ListView
 from .forms import ContractDeviceMismatchError, ExcelUploadForm, UnknownOrganizationsError
 from .models import CounterChangeLog, MonthControl, MonthlyReport
 from .models_modelspec import SerialEditOverride
-from .services import recompute_group
+from .services import recompute_for_report
 from .services.audit_service import AuditService
 from .specs import (
     allowed_counter_fields,
@@ -511,17 +511,21 @@ def upload_excel(request):
                     records_affected=0,
                     fields_changed=[],
                     success=False,
-                    error_message=(f"contract_mismatch: missing={len(e.missing)}, org_mismatch={len(e.org_mismatch)}"),
+                    error_message=(
+                        f"contract_mismatch: missing={len(e.missing)}, org_mismatch={len(e.org_mismatch)}, "
+                        f"missing_serial={len(e.missing_serial)}"
+                    ),
                 )
                 return JsonResponse(
                     {
                         "success": False,
                         "error": (
-                            "Файл отклонён: часть принтеров отсутствует в договорах "
+                            "Файл отклонён: часть принтеров без серийного номера, отсутствует в договорах "
                             "или числится за другой организацией."
                         ),
                         "missing_in_contracts": e.missing,
                         "organization_mismatches": e.org_mismatch,
+                        "missing_serial": e.missing_serial,
                     },
                     status=400,
                 )
@@ -701,7 +705,7 @@ def api_update_counters(request, pk: int):
             logger.error(f"Ошибка записи аудита: {e}")
 
     # пересчитываем только свою группу
-    recompute_group(obj.month, obj.serial_number, obj.inventory_number)
+    recompute_for_report(obj)
 
     # GRANULAR UPDATE: Получаем все записи группы для отправки обновлений total_prints
     # Формируем запрос для группы (аналогично recompute_group)
@@ -715,7 +719,14 @@ def api_update_counters(request, pk: int):
             qs = qs.filter(serial_number__iexact=sn)
         else:
             qs = qs.filter(inventory_number__iexact=inv)
-        group_reports = list(qs.values("id", "total_prints"))
+        group_reports = [
+            {"id": r["id"], "total_prints": r["total_prints"]}
+            for r in qs.values("id", "total_prints", "serial_number", "inventory_number")
+            if (r["serial_number"] or "").strip() == sn and (r["inventory_number"] or "").strip() == inv
+        ]
+    if not any(r["id"] == obj.id for r in group_reports):
+        # Строка без ключей (или не найденная по ним) — её итог тоже надо разослать
+        group_reports.append(MonthlyReport.objects.filter(pk=obj.pk).values("id", "total_prints").first())
 
     obj.refresh_from_db()
 
@@ -985,11 +996,16 @@ def api_reset_manual_flag(request, pk: int):
 
         obj.save(update_fields=[field_name, f"{field_name}_manual"])
 
+        # *_end поменялся — итог группы надо пересчитать, иначе total_prints остаётся старым
+        recompute_for_report(obj)
+        obj.refresh_from_db(fields=["total_prints"])
+
         return JsonResponse(
             {
                 "ok": True,
                 "message": f"Поле {field_name} возвращено к автоматическому режиму",
                 "new_value": auto_value,
+                "total_prints": obj.total_prints,
             }
         )
 
@@ -2185,11 +2201,16 @@ def reset_manual_flags(request):
 
     report.save()
 
+    # *_end мог поменяться — пересчитываем итог группы, иначе total_prints остаётся старым
+    recompute_for_report(report)
+    report.refresh_from_db(fields=["total_prints"])
+
     return JsonResponse(
         {
             "success": True,
             "message": f"Сброшено флагов: {reset_count}. Принтер возвращен на автоматический опрос.",
             "reset_count": reset_count,
+            "total_prints": report.total_prints,
         }
     )
 

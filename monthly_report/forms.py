@@ -26,12 +26,19 @@ class UnknownOrganizationsError(Exception):
 
 
 class ContractDeviceMismatchError(Exception):
-    """Raised when uploaded printers are missing from contracts or belong to another organization."""
+    """
+    Raised when uploaded printers are missing from contracts, belong to another organization
+    or have no serial number at all.
+    """
 
-    def __init__(self, missing: list[dict], org_mismatch: list[dict]):
+    def __init__(self, missing: list[dict], org_mismatch: list[dict], missing_serial: list[dict] | None = None):
         self.missing = missing
         self.org_mismatch = org_mismatch
-        super().__init__(f"Contract device mismatch: missing={len(missing)}, org_mismatch={len(org_mismatch)}")
+        self.missing_serial = missing_serial or []
+        super().__init__(
+            f"Contract device mismatch: missing={len(missing)}, org_mismatch={len(org_mismatch)}, "
+            f"missing_serial={len(self.missing_serial)}"
+        )
 
 
 def _normalize_org_name(name: str) -> str:
@@ -304,6 +311,9 @@ class ExcelUploadForm(forms.Form):
 
         missing_in_contracts: dict[str, dict] = {}
         org_mismatches: dict[str, dict] = {}
+        # Строки без серийника: их нельзя сверить с договором, а пересчёт итогов и автоопрос
+        # опираются на серийник. Такие строки отклоняют файл, как и остальные проверки.
+        missing_serial: list[dict] = []
 
         rows: list[MonthlyReport] = []
         models_seen: set[str] = set()
@@ -400,7 +410,17 @@ class ExcelUploadForm(forms.Form):
 
             # ---- проверка наличия принтера в договорах и совпадения организации ----
             serial_key = data["serial_number"].strip().casefold()
-            if serial_key:
+            if not serial_key:
+                missing_serial.append(
+                    {
+                        "order_number": data["order_number"],
+                        "organization": data["organization"],
+                        "equipment_model": data["equipment_model"],
+                        "inventory_number": data["inventory_number"],
+                        "address": data["address"],
+                    }
+                )
+            else:
                 entry = contract_map.get(serial_key)
                 if entry is not None:
                     data["glpi_location"] = entry["glpi_location"]
@@ -426,10 +446,11 @@ class ExcelUploadForm(forms.Form):
             rows.append(MonthlyReport(**data))
             models_seen.add(data["equipment_model"])
 
-        if missing_in_contracts or org_mismatches:
+        if missing_in_contracts or org_mismatches or missing_serial:
             raise ContractDeviceMismatchError(
                 missing=list(missing_in_contracts.values()),
                 org_mismatch=list(org_mismatches.values()),
+                missing_serial=missing_serial,
             )
 
         # очистка месяца — только после успешных проверок, чтобы не терять данные при отклонении файла

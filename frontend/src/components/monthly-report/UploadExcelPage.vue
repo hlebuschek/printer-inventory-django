@@ -112,6 +112,19 @@
                 и добавьте недостающие или исправьте написание в файле.
               </small>
             </div>
+            <div v-if="missingSerial.length" class="mt-2">
+              <strong>Не заполнен серийный номер:</strong>
+              <ul class="mb-2 mt-1">
+                <li v-for="item in missingSerial" :key="item.order_number + '|' + item.equipment_model">
+                  № п/п {{ item.order_number }} — {{ item.equipment_model }} ({{ item.organization }}<template
+                    v-if="item.address">, {{ item.address }}</template>), инв. номер «{{ item.inventory_number || '—' }}»
+                </li>
+              </ul>
+              <small>
+                Укажите серийный номер в файле. Без него строку нельзя сверить с договором, и итоги
+                по таким строкам считаются неверно.
+              </small>
+            </div>
             <div v-if="missingInContracts.length" class="mt-2">
               <strong>Не найдены в договорах:</strong>
               <ul class="mb-2 mt-1">
@@ -178,6 +191,7 @@ const uploading = ref(false)
 const error = ref('')
 const unknownOrganizations = ref([])
 const missingInContracts = ref([])
+const missingSerial = ref([])
 const orgMismatches = ref([])
 const success = ref('')
 const uploadedMonthUrl = ref('')
@@ -204,6 +218,7 @@ function handleFileChange(event) {
   error.value = ''
   unknownOrganizations.value = []
   missingInContracts.value = []
+  missingSerial.value = []
   orgMismatches.value = []
   success.value = ''
 }
@@ -240,6 +255,7 @@ async function handleSubmit() {
   error.value = ''
   unknownOrganizations.value = []
   missingInContracts.value = []
+  missingSerial.value = []
   orgMismatches.value = []
   success.value = ''
 
@@ -286,6 +302,9 @@ async function handleSubmit() {
         error.value = responseData.error || 'Произошла ошибка при загрузке файла'
         if (Array.isArray(responseData.unknown_organizations)) {
           unknownOrganizations.value = responseData.unknown_organizations
+        }
+        if (Array.isArray(responseData.missing_serial)) {
+          missingSerial.value = responseData.missing_serial
         }
         if (Array.isArray(responseData.missing_in_contracts)) {
           missingInContracts.value = responseData.missing_in_contracts

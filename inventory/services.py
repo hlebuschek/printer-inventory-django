@@ -885,7 +885,7 @@ def sync_to_monthly_reports(printer, counters):
     try:
 
         from monthly_report.models import MonthControl, MonthlyReport
-        from monthly_report.services import recompute_group
+        from monthly_report.services import recompute_for_report
 
         # Получаем serial_number из printer
         serial = printer.serial_number
@@ -992,15 +992,17 @@ def sync_to_monthly_reports(printer, counters):
             if updated_fields_set:
                 report.save(update_fields=list(updated_fields_set))
 
-            # Пересчитываем total_prints для группы
-            if changed:
-                try:
-                    recompute_group(report.month, report.serial_number, report.inventory_number)
-                    report.refresh_from_db()
+            # Пересчитываем total_prints для группы всегда, а не только при изменении счётчиков:
+            # так самоисправляются итоги, устаревшие после правок *_end в обход пересчёта.
+            try:
+                old_total = report.total_prints
+                recompute_for_report(report)
+                report.refresh_from_db()
+                if changed or report.total_prints != old_total:
                     updated_reports.append(report)
                     logger.info(f"  Пересчитано total_prints для report_id={report.id}: {report.total_prints}")
-                except Exception as e:
-                    logger.error(f"  Ошибка пересчёта для report_id={report.id}: {e}")
+            except Exception as e:
+                logger.error(f"  Ошибка пересчёта для report_id={report.id}: {e}")
 
         # Отправляем WebSocket уведомления для обновлённых записей
         for report in updated_reports:

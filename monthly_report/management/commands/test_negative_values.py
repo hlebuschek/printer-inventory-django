@@ -114,7 +114,7 @@ class Command(BaseCommand):
         self.stdout.write(f"Создана запись: ID={test_report2.id}, total_prints={test_report2.total_prints}")
 
         # Вызываем recompute_group
-        recompute_group(test_report2.month, test_report2.serial_number, None)
+        recompute_group(test_report2.month, test_report2.serial_number, test_report2.inventory_number)
 
         # Проверяем результат
         test_report2.refresh_from_db()

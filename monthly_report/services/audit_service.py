@@ -185,8 +185,8 @@ class AuditService:
         )
 
         # Пересчитываем группу
-        from ..services import recompute_group
+        from ..services import recompute_for_report
 
-        recompute_group(monthly_report.month, monthly_report.serial_number, monthly_report.inventory_number)
+        recompute_for_report(monthly_report)
 
         return True

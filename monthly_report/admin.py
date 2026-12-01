@@ -158,9 +158,13 @@ class MonthlyReportAdmin(admin.ModelAdmin):
 
     @admin.action(description=_("Пересчитать показатели (total_prints, k1, k2)"))
     def recalculate_metrics(self, request, queryset):
+        from .services import recompute_for_report
+
         count = 0
         for obj in queryset:
-            obj.save()  # пересчёт по логике модели/сигналов
+            obj.save()  # k1, k2 считаются в MonthlyReport.save()
+            # total_prints раскладывается по группам дублей сервисом, save() его не трогает
+            recompute_for_report(obj)
             count += 1
         self.message_user(request, _(f"Пересчитано записей: {count}"))
 
