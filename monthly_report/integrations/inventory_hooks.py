@@ -124,10 +124,10 @@ def on_inventory_snapshot_saved(sender, instance, created, **kwargs):
 
             # Опционально: пересчитываем группы
             try:
-                from ..services import recompute_group
+                from ..services import recompute_for_report
 
                 for report in updated_reports:
-                    recompute_group(report.month, report.serial_number, report.inventory_number)
+                    recompute_for_report(report)
             except Exception as e:
                 logger.error(f"Ошибка пересчета группы после автосинхронизации: {e}")
 

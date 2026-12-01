@@ -46,8 +46,29 @@ def _calculate_page_counts(obj: MonthlyReport) -> Tuple[int, int, int]:
     return a4_total, a3_total, combined_total
 
 
+def _recompute_single(row: MonthlyReport) -> None:
+    """Итог для строки вне группы: A4 + A3."""
+    _, _, combined = _calculate_page_counts(row)
+    if row.total_prints != combined:
+        row.total_prints = combined
+        MonthlyReport.objects.filter(pk=row.pk).update(total_prints=combined)
+
+
+def recompute_for_report(report: MonthlyReport) -> None:
+    """
+    Пересчитать total_prints группы, в которую входит строка, и гарантированно — саму строку.
+
+    recompute_group ищет строки по ключам и молча ничего не делает, если ключи пустые
+    (несетевой принтер без серийника и инв. номера) или не совпали с записью в БД.
+    Тогда строка считается одиночной, иначе её итог навсегда остаётся старым (часто 0).
+    """
+    touched = recompute_group(report.month, report.serial_number, report.inventory_number)
+    if report.pk not in touched:
+        _recompute_single(report)
+
+
 @transaction.atomic
-def recompute_group(month, serial: Optional[str], inventory: Optional[str]) -> None:
+def recompute_group(month, serial: Optional[str], inventory: Optional[str]) -> List[int]:
     """
     Пересчитать total_prints в группе за указанный месяц.
 
@@ -55,17 +76,18 @@ def recompute_group(month, serial: Optional[str], inventory: Optional[str]) -> N
     - Если в группе 1 запись: A4 + A3
     - Если в группе >1 запись (дубли): первая строка = только A4, остальные = только A3
 
-    Правило группировки:
-    - Если задан serial -> по serial (case-insensitive)
-    - Иначе по inventory (case-insensitive)
-    - Пустые ключи не группируются
+    Правило группировки — пара (серийник, инв. номер), как в таблице и при проверке правки
+    (views._get_duplicate_groups). Раньше без серийника группировали только по инв. номеру,
+    и строка с серийником "" и инв. «отсутствует» собирала в одну «группу дублей» сотни чужих
+    строк с тем же инв. номером — их итоги обнулялись (оставалось только A3).
+    Пустые ключи не группируются.
     """
     sn = (serial or "").strip()
     inv = (inventory or "").strip()
 
     if not sn and not inv:
         logger.warning(f"recompute_group: пустые ключи для месяца {month}")
-        return
+        return []
 
     # Формируем запрос
     qs = MonthlyReport.objects.select_for_update().filter(month=month)
@@ -74,10 +96,14 @@ def recompute_group(month, serial: Optional[str], inventory: Optional[str]) -> N
     else:
         qs = qs.filter(inventory_number__iexact=inv)
 
-    rows = list(qs.order_by("order_number", "id"))
+    rows = [
+        r
+        for r in qs.order_by("order_number", "id")
+        if (r.serial_number or "").strip() == sn and (r.inventory_number or "").strip() == inv
+    ]
     if not rows:
         logger.info(f"recompute_group: нет записей для {sn or inv} в {month}")
-        return
+        return []
 
     # Вычисляем счетчики для каждой записи
     calculations = []
@@ -103,6 +129,7 @@ def recompute_group(month, serial: Optional[str], inventory: Optional[str]) -> N
     MonthlyReport.objects.bulk_update([calc[0] for calc in calculations], ["total_prints"])
 
     logger.info(f"recompute_group: обновлено {len(rows)} записей для {sn or inv} в {month}")
+    return [row.pk for row in rows]
 
 
 def _distribute_prints_for_duplicates(calculations: List[Tuple[MonthlyReport, int, int, int]]) -> None:
@@ -139,34 +166,30 @@ def recompute_month(month) -> None:
 
     try:
         with transaction.atomic():
-            # Все непустые серийники
-            serials = (
+            # Группы = пары (серийник, инв. номер), как в таблице
+            keys = (
                 MonthlyReport.objects.filter(month=month)
-                .exclude(serial_number__isnull=True)
-                .exclude(serial_number__exact="")
-                .values_list("serial_number", flat=True)
+                .exclude(
+                    models.Q(serial_number__isnull=True) | models.Q(serial_number__exact=""),
+                    models.Q(inventory_number__isnull=True) | models.Q(inventory_number__exact=""),
+                )
+                .order_by()
+                .values_list("serial_number", "inventory_number")
                 .distinct()
             )
+            keys = {((sn or "").strip(), (inv or "").strip()) for sn, inv in keys}
+            logger.info(f"Найдено {len(keys)} групп (серийник, инв. номер)")
 
-            logger.info(f"Найдено {len(serials)} уникальных серийников")
+            for sn, inv in keys:
+                recompute_group(month, sn, inv)
 
-            for sn in serials:
-                recompute_group(month, sn, None)
-
-            # Инвентарные только у тех строк, где нет SN
-            inventories = (
-                MonthlyReport.objects.filter(month=month)
-                .filter(models.Q(serial_number__isnull=True) | models.Q(serial_number__exact=""))
-                .exclude(inventory_number__isnull=True)
-                .exclude(inventory_number__exact="")
-                .values_list("inventory_number", flat=True)
-                .distinct()
+            # Строки без серийника и инв. номера в группы не попадают — считаем их по отдельности
+            orphans = MonthlyReport.objects.filter(month=month).filter(
+                models.Q(serial_number__isnull=True) | models.Q(serial_number__exact=""),
+                models.Q(inventory_number__isnull=True) | models.Q(inventory_number__exact=""),
             )
-
-            logger.info(f"Найдено {len(inventories)} уникальных инвентарных номеров")
-
-            for inv in inventories:
-                recompute_group(month, None, inv)
+            for row in orphans:
+                _recompute_single(row)
 
     except Exception as e:
         logger.error(f"Ошибка при пересчете месяца {month}: {e}")
