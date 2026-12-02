@@ -102,6 +102,10 @@ class FallbackBase(TestCase):
             p = patch(target, return_value=value)
             p.start()
             self.addCleanup(p.stop)
+        # В большинстве тестов одной совпавшей сверки достаточно, чтобы PJL считался подтверждённым
+        trust = override_settings(PJL_TRUST_SAMPLES=1)
+        trust.enable()
+        self.addCleanup(trust.disable)
 
     def printer(self, serial="VE58Z29469", model=None, **kw):
         _ip[0] += 1
@@ -109,12 +113,18 @@ class FallbackBase(TestCase):
             ip_address=f"10.1.0.{_ip[0]}", serial_number=serial, device_model=model or self.kyo_model, **kw
         )
 
-    def history(self, printer, hours_ago=48, **counters):
-        task = InventoryTask.objects.create(printer=printer, status="SUCCESS")
-        InventoryTask.objects.filter(pk=task.pk).update(task_timestamp=timezone.now() - timedelta(hours=hours_ago))
+    def history(self, printer, hours_ago=48, pjl_total="same", data_source=DataSource.SNMP_LOCAL, **counters):
+        """Успешный опрос в прошлом; pjl_total по умолчанию = общему счётчику (сверка совпала), None — не снимали."""
         base = {"bw_a3": 0, "bw_a4": 0, "color_a3": 0, "color_a4": 0}
         base.update(counters)
         base.setdefault("total_pages", sum(base.values()))
+        task = InventoryTask.objects.create(
+            printer=printer,
+            status="SUCCESS",
+            data_source=data_source,
+            pjl_total=base["total_pages"] if pjl_total == "same" else pjl_total,
+        )
+        InventoryTask.objects.filter(pk=task.pk).update(task_timestamp=timezone.now() - timedelta(hours=hours_ago))
         PageCounter.objects.create(task=task, toner_black="44", **base)
         return task
 
@@ -289,10 +299,11 @@ class CrosscheckTests(FallbackBase):
 
     def test_mismatch_rejected_in_check_mode(self):
         p = self.printer(serial="VCF8206637")
+        self.history(p, bw_a4=51700)  # PJL раньше совпадал — подтверждён
         with self.device(serial="VCF8206637", pagecount=51813):
             ok, _ = self.poll(p, snmp_xml("VCF8206637", total=58200))
         self.assertFalse(ok)
-        t = InventoryTask.objects.get(printer=p)
+        t = InventoryTask.objects.filter(printer=p).latest("pk")
         self.assertEqual((t.status, t.pjl_total), ("HISTORICAL_INCONSISTENCY", 51813))
         self.assertIn("58200", t.error_message)
         self.assertIn("51813", t.error_message)
@@ -326,11 +337,12 @@ class CrosscheckTests(FallbackBase):
 
     def test_formats_above_pjl_rejected(self):
         p = self.printer(serial="TA3011")
+        self.history(p, bw_a4=351900, bw_a3=54900, total_pages=407800)
         xml = snmp_xml("TA3011", print_a3=54926, print_a4=351988 + 182066, total=407855)
         with self.device(serial="TA3011", pagecount=407855):
             ok, _ = self.poll(p, xml)
         self.assertFalse(ok)
-        self.assertIn("A4+A3 по SNMP", InventoryTask.objects.get(printer=p).error_message)
+        self.assertIn("A4+A3 по SNMP", InventoryTask.objects.filter(printer=p).latest("pk").error_message)
 
     def test_collect_mode_only_stores(self):
         p = self.printer(serial="CNB123", model=self.hp_model)
@@ -362,6 +374,93 @@ class CrosscheckTests(FallbackBase):
         self.assertTrue(ok)
 
 
+class TrustTests(FallbackBase):
+    """PJL доверяется принтеру, только если совпадал с SNMP; иначе верим SNMP и не снимаем по PJL."""
+
+    poll = CrosscheckTests.poll
+
+    def test_untrusted_pjl_above_snmp_does_not_reject(self):
+        """Реальный случай: PJL сильно больше веба, SNMP правильный."""
+        p = self.printer(serial="VCF8206637")
+        self.history(p, bw_a4=51000, pjl_total=71000)
+        with self.device(serial="VCF8206637", pagecount=71813):
+            ok, msg = self.poll(p, snmp_xml("VCF8206637", total=51813))
+        self.assertTrue(ok, msg)
+        t = InventoryTask.objects.filter(printer=p).latest("pk")
+        self.assertEqual((t.status, t.pjl_total), ("SUCCESS", 71813))
+
+    def test_no_samples_does_not_reject(self):
+        p = self.printer(serial="VCF8206637")
+        with self.device(serial="VCF8206637", pagecount=71813):
+            ok, msg = self.poll(p, snmp_xml("VCF8206637", total=51813))
+        self.assertTrue(ok, msg)
+
+    def test_rejections_keep_trust(self):
+        """Отклонённые сверкой опросы не успешны и доверие не снимают: защита держится."""
+        p = self.printer(serial="VCF8206637")
+        self.history(p, bw_a4=51700)
+        for _ in range(2):
+            with self.device(serial="VCF8206637", pagecount=51813):
+                ok, _ = self.poll(p, snmp_xml("VCF8206637", total=58200))
+            self.assertFalse(ok)
+        self.assertEqual(InventoryTask.objects.filter(printer=p, status="HISTORICAL_INCONSISTENCY").count(), 2)
+
+    def test_fallback_skipped_when_pjl_disagreed(self):
+        p = self.printer()
+        self.history(p, color_a4=17173, pjl_total=37173)
+        with self.device(pagecount=38000) as rd:
+            ok, _ = run_inventory_for_printer(p.id)
+        self.assertFalse(ok)
+        rd.assert_not_called()
+        failed = InventoryTask.objects.filter(printer=p, status="FAILED").get()
+        self.assertTrue(failed.note.startswith("PJL: счётчик по PJL не подтверждён сверкой с SNMP"), failed.note)
+        self.assertIn("(+20000)", failed.note)
+        self.assertFalse(InventoryTask.objects.filter(data_source=DataSource.PJL).exists())
+
+    def test_fallback_needs_n_confirmations(self):
+        p = self.printer()
+        with self.settings(PJL_TRUST_SAMPLES=3):
+            self.history(p, hours_ago=96, color_a4=17000)
+            self.history(p, hours_ago=72, color_a4=17100)
+            with self.device() as rd:
+                self.assertFalse(run_inventory_for_printer(p.id)[0])
+            rd.assert_not_called()
+            note = InventoryTask.objects.filter(printer=p, status="FAILED").latest("pk").note
+            self.assertIn("совпадений 2 из нужных 3", note)
+
+            self.history(p, hours_ago=48, color_a4=17173)
+            with self.device():
+                ok, msg = run_inventory_for_printer(p.id)
+            self.assertTrue(ok, msg)
+
+    def test_trust_map_uses_latest_snmp_samples(self):
+        p = self.printer()
+        with self.settings(PJL_TRUST_SAMPLES=2):
+            self.history(p, hours_ago=100, color_a4=1000, pjl_total=9000)  # старое расхождение
+            self.history(p, hours_ago=90, color_a4=1100)
+            self.history(p, hours_ago=80, color_a4=1150, pjl_total=None)  # PJL не снимали — не считается
+            self.history(p, hours_ago=70, color_a4=1200)
+            self.history(p, hours_ago=60, color_a4=5000, data_source=DataSource.PJL)  # сам PJL — не сверка
+            trust = services_pjl.trust_of(p)
+            self.assertTrue(trust["trusted"], trust)
+            self.assertEqual(trust["confirmed"], 2)
+
+            self.history(p, hours_ago=50, color_a4=1300, pjl_total=1500)
+            trust = services_pjl.trust_of(p)
+            self.assertFalse(trust["trusted"])
+            self.assertEqual((trust["mismatch"]["pjl"], trust["mismatch"]["snmp"]), (1500, 1300))
+            self.assertIn("(+200)", trust["text"])
+
+    def test_pjl_row_in_history_does_not_block_snmp(self):
+        """Завышенный счётчик, уже записанный по PJL, не отклоняет правильный SNMP как «падение»."""
+        pantum = Manufacturer.objects.create(name="Pantum")
+        p = self.printer(serial="PN1", model=DeviceModel.objects.create(manufacturer=pantum, name="P3010"))
+        self.history(p, hours_ago=72, bw_a4=10000)
+        self.history(p, hours_ago=48, bw_a4=20000, data_source=DataSource.PJL)
+        ok, msg = self.poll(p, snmp_xml("PN1", total=10100))
+        self.assertTrue(ok, msg)
+
+
 @modify_settings(
     MIDDLEWARE={
         "remove": [
@@ -389,5 +488,23 @@ class HungPageTests(FallbackBase):
         self.assertContains(resp, "По PJL (9100)")
         self.assertContains(resp, "<b>18744</b>")
         self.assertContains(resp, "Панель: Требуется обслуживание. (Кассета 1)")
+        resp = self.client.get(reverse("inventory:reboot_export") + "?tab=active")
+        self.assertEqual(resp.status_code, 200)
+
+    def test_hung_page_shows_pjl_not_confirmed(self):
+        p = self.printer()
+        self.history(p, hours_ago=72, color_a4=17173, pjl_total=37173)
+        Printer.objects.filter(pk=p.pk).update(http_ok=True, http_code=200, http_checked_at=timezone.now())
+        with self.device():
+            run_inventory_for_printer(p.id)
+        reboot.detect_hung()
+        user = User.objects.create_user("u2", password="p")
+        user.user_permissions.add(
+            Permission.objects.get(codename="manage_printer_reboot"),
+            Permission.objects.get(codename="access_inventory_app"),
+        )
+        self.client.force_login(user)
+        resp = self.client.get(reverse("inventory:reboot_hung_list"))
+        self.assertContains(resp, "не подтверждён сверкой с SNMP")
         resp = self.client.get(reverse("inventory:reboot_export") + "?tab=active")
         self.assertEqual(resp.status_code, 200)

@@ -49,6 +49,7 @@ HUNG_COLUMNS = [
     ),
     ("PJL: панель", 40, lambda h: getattr(h, "pjl_panel", "")),
     ("PJL: почему не снять", 40, lambda h: getattr(h, "pjl_skip", "")),
+    ("PJL: сверка с SNMP", 40, lambda h: h.pjl_trust["text"] if getattr(h, "pjl_trust", None) else ""),
     ("Веб отвечает", 10, lambda h: _yes_no(h.http_ok)),
     ("Веб: код ответа", 10, lambda h: h.http_code),
     ("Веб: заголовок или ошибка", 40, lambda h: h.http_note),

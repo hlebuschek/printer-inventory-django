@@ -12,15 +12,23 @@ PJL отдаёт только общий счётчик (INFO PAGECOUNT, лис�
   check    — то же + расхождение с SNMP больше PJL_CROSSCHECK_TOLERANCE отклоняет опрос (см. snmp_vs_pjl)
              (Kyocera иногда прибавляет по SNMP счётчик сканирования), а если SNMP не ответил —
              счётчик A4-аппарата снимается по PJL (цветной -> color_a4, ч/б -> bw_a4, по последнему опросу).
+
+Доверие к PJL — по каждому принтеру отдельно (trust_map): PAGECOUNT на разных прошивках считает разное
+(стороны дуплекса, служебные страницы, A3 за 2). Отклонение SNMP и запасной опрос работают, только если
+в последних PJL_TRUST_SAMPLES успешных SNMP-опросах PJL совпадал с SNMP. Отклонённые сверкой опросы
+не успешны и доверие не меняют — защита от счётчика сканирования держится, пока SNMP не придёт в норму.
 """
 
 import logging
 import re
 import socket
 import time
-from typing import Dict, List, Optional, Tuple
+from typing import Dict, Iterable, List, Optional, Tuple
 
 from django.conf import settings
+from django.db.models import F, Window
+from django.db.models.functions import RowNumber
+from django.utils import timezone
 
 from .models import DataSource, InventoryTask, PageCounter, Printer
 
@@ -145,6 +153,9 @@ def fallback_counters(printer: Printer, snmp_error: str) -> Tuple[Optional[Dict]
     field, reason = device_format(printer)
     if field is None:
         return None, reason
+    trust = trust_of(printer)
+    if not trust["trusted"]:
+        return None, f"счётчик по PJL {trust['text']}"
     try:
         dev = read_device(printer.ip_address)
     except OSError as e:
@@ -193,6 +204,11 @@ def crosscheck(printer: Printer, counters: Dict) -> Tuple[Optional[int], str]:
     logger.warning(f"PJL crosscheck {printer.ip_address} ({mode}): " + "; ".join(problems))
     if mode != CHECK or not dev["serial"]:
         return pjl, ""  # только сбор / не уверены, что это тот же аппарат, — не отклоняем
+    trust = trust_of(printer)
+    if not trust["trusted"]:
+        # PJL этого принтера не доказал, что считает то же, что SNMP, — верим SNMP
+        logger.warning(f"PJL crosscheck {printer.ip_address}: не отклоняем, PJL {trust['text']}")
+        return pjl, ""
     return pjl, (
         "; ".join(problems) + f" (допуск {tolerance} стр.). Возможно, принтер прибавил по SNMP счётчик сканирования. "
         "Данные отклонены."
@@ -214,6 +230,70 @@ def snmp_vs_pjl(counters: Dict, pjl: int, tolerance: int) -> List[str]:
     if formats - pjl > tolerance:
         problems.append(f"A4+A3 по SNMP {formats} больше общего счётчика по PJL {pjl} на {formats - pjl}")
     return problems
+
+
+_COUNTER_FIELDS = ("bw_a4", "bw_a3", "color_a4", "color_a3", "total_pages")
+
+
+def _trust_text(trusted: bool, confirmed: int, needed: int, mismatch: Optional[Dict]) -> str:
+    if trusted:
+        return f"подтверждён: совпадал с SNMP в последних {needed} опросах"
+    if mismatch:
+        at = timezone.localtime(mismatch["at"]).strftime("%d.%m %H:%M")
+        return (
+            f"не подтверждён сверкой с SNMP: {at} по PJL {mismatch['pjl']}, по SNMP {mismatch['snmp']} "
+            f"({mismatch['pjl'] - mismatch['snmp']:+d})"
+        )
+    return f"не подтверждён сверкой с SNMP: совпадений {confirmed} из нужных {needed}"
+
+
+def trust_map(printer_ids: Iterable[int]) -> Dict[int, Dict]:
+    """
+    Подтверждён ли PJL у каждого принтера: последние PJL_TRUST_SAMPLES успешных SNMP-опросов (не PJL),
+    у которых снят pjl_total, все совпали с SNMP (snmp_vs_pjl). Одним запросом на все принтеры.
+    -> {printer_id: {"trusted", "confirmed", "needed", "mismatch": {pjl, snmp, at} | None, "text"}}
+    """
+    ids = list(printer_ids)
+    needed = max(1, int(getattr(settings, "PJL_TRUST_SAMPLES", 3)))
+    tolerance = int(getattr(settings, "PJL_CROSSCHECK_TOLERANCE", 50))
+    rows = (
+        PageCounter.objects.filter(task__printer_id__in=ids, task__status="SUCCESS", task__pjl_total__isnull=False)
+        .exclude(task__data_source=DataSource.PJL)
+        .annotate(
+            rn=Window(
+                RowNumber(),
+                partition_by=[F("task__printer_id")],
+                order_by=[F("task__task_timestamp").desc(), F("task_id").desc()],
+            )
+        )
+        .filter(rn__lte=needed)
+        .values("task__printer_id", "task__pjl_total", "task__task_timestamp", "rn", *_COUNTER_FIELDS)
+    )
+    samples: Dict[int, List[Dict]] = {}
+    for r in rows:
+        samples.setdefault(r["task__printer_id"], []).append(r)
+    out = {}
+    for pid in ids:
+        confirmed, mismatch = 0, None
+        for r in sorted(samples.get(pid, []), key=lambda x: x["rn"]):
+            if snmp_vs_pjl(r, r["task__pjl_total"], tolerance):
+                snmp = r["total_pages"] or sum(r[k] or 0 for k in _COUNTER_FIELDS[:4])
+                mismatch = {"pjl": r["task__pjl_total"], "snmp": snmp, "at": r["task__task_timestamp"]}
+                break
+            confirmed += 1
+        trusted = confirmed >= needed
+        out[pid] = {
+            "trusted": trusted,
+            "confirmed": confirmed,
+            "needed": needed,
+            "mismatch": mismatch,
+            "text": _trust_text(trusted, confirmed, needed, mismatch),
+        }
+    return out
+
+
+def trust_of(printer: Printer) -> Dict:
+    return trust_map([printer.id])[printer.id]
 
 
 MODE_LABELS = {OFF: "выключен", COLLECT: "только сбор", CHECK: "сверка + запасной опрос"}
@@ -244,8 +324,10 @@ def attach_hung_info(rows) -> None:
         .order_by("printer_id", "-task_timestamp")
         .distinct("printer_id")
     }
+    trust = trust_map(ids)
     for hp in rows:
         hp.pjl_mode = mode_for(hp.printer)
+        hp.pjl_trust = trust[hp.printer_id] if hp.pjl_mode != OFF else None
         hp.pjl_mode_label = MODE_LABELS.get(hp.pjl_mode, hp.pjl_mode)
         hp.pjl_ok = ok.get(hp.printer_id)
         hp.pjl_panel = panel_from_note(hp.pjl_ok.note) if hp.pjl_ok else ""
