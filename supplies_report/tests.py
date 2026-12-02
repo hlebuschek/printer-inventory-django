@@ -1,16 +1,18 @@
-from datetime import datetime
+from datetime import datetime, timedelta
 from types import SimpleNamespace
 from unittest import skipUnless
 
 from django.db import connection
 from django.test import SimpleTestCase, TestCase
+from django.utils import timezone
 
-from inventory.models import InventoryTask, Organization, PageCounter, Printer
+from inventory.models import DataSource, HungPrinter, InventoryTask, Organization, PageCounter, Printer
 from supplies_report.models import ReportGroup, ReportGroupItem
 from supplies_report.services import (
     _format_toner_value,
     _multiline_html,
     build_report_data,
+    stale_text,
     format_subject,
     printer_model_name,
     split_emails,
@@ -101,3 +103,58 @@ class BuildReportDataTests(TestCase):
         rows = build_report_data(self.group)
         self.assertTrue(rows[0].no_data)
         self.assertEqual(rows[0].consumables, [])
+
+
+@skipUnless(connection.vendor == "postgresql", "build_report_data использует DISTINCT ON (Postgres)")
+class NeedsRebootTests(TestCase):
+    """SNMP завис, но принтер в сети: счётчик по PJL или живой веб -> «нужна перезагрузка»."""
+
+    def setUp(self):
+        self.group = ReportGroup.objects.create(name="Группа 1", stale_threshold_hours=24)
+        self.printer = Printer.objects.create(ip_address="10.0.0.9", serial_number="S9", model="Kyocera")
+        ReportGroupItem.objects.create(group=self.group, printer=self.printer)
+
+    def task(self, hours_ago, source=DataSource.SNMP_LOCAL, **counter):
+        t = InventoryTask.objects.create(printer=self.printer, status="SUCCESS", data_source=source)
+        when = timezone.now() - timedelta(hours=hours_ago)
+        InventoryTask.objects.filter(pk=t.pk).update(task_timestamp=when)
+        pc = PageCounter.objects.create(task=t, **counter)
+        PageCounter.objects.filter(pk=pc.pk).update(recorded_at=when)
+        return t
+
+    def test_pjl_counter_does_not_hide_consumables_and_asks_reboot(self):
+        self.task(72, toner_black="44")
+        self.task(1, DataSource.PJL, bw_a4=62240, total_pages=62240)
+        row = build_report_data(self.group)[0]
+        self.assertEqual(row.consumables[0].toner_text, "44%")  # расходники из последнего SNMP-опроса
+        self.assertTrue(row.is_stale)
+        self.assertTrue(row.needs_reboot)
+        self.assertIn("нужна перезагрузка, расходники от", stale_text(row))
+
+    def test_offline_keeps_old_note(self):
+        self.task(72, toner_black="44")
+        self.task(48, DataSource.PJL, bw_a4=62240, total_pages=62240)  # PJL тоже давно молчит
+        row = build_report_data(self.group)[0]
+        self.assertFalse(row.needs_reboot)
+        self.assertTrue(stale_text(row).startswith("данные от "))
+
+    def test_hung_with_live_web_asks_reboot(self):
+        self.task(72, toner_black="44")
+        HungPrinter.objects.create(
+            printer=self.printer, state=HungPrinter.HUNG, http_ok=True, http_checked_at=timezone.now()
+        )
+        self.assertTrue(build_report_data(self.group)[0].needs_reboot)
+
+    def test_hung_offline_keeps_old_note(self):
+        self.task(72, toner_black="44")
+        HungPrinter.objects.create(printer=self.printer, state=HungPrinter.OFFLINE, http_checked_at=timezone.now())
+        self.assertFalse(build_report_data(self.group)[0].needs_reboot)
+
+    def test_fresh_data_no_note(self):
+        self.task(1, toner_black="44")
+        HungPrinter.objects.create(
+            printer=self.printer, state=HungPrinter.HUNG, http_ok=True, http_checked_at=timezone.now()
+        )
+        row = build_report_data(self.group)[0]
+        self.assertFalse(row.needs_reboot)
+        self.assertEqual(stale_text(row), "")

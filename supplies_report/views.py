@@ -105,6 +105,7 @@ def _serialize_row(row) -> dict:
         "last_polled_at": row.last_polled_at.isoformat() if row.last_polled_at else None,
         "is_stale": row.is_stale,
         "no_data": row.no_data,
+        "needs_reboot": row.needs_reboot,
     }
 
 
