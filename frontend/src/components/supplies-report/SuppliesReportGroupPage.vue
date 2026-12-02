@@ -489,6 +489,18 @@ const savedSettingsLabel = computed(() =>
 // Inline component для пометки stale
 const StaleNote = (props) => {
   const row = props.row
+  if (row.needs_reboot) {
+    let tail = ', расходники неизвестны'
+    if (row.last_polled_at) {
+      const d = new Date(row.last_polled_at)
+      tail = `, расходники от ${pad(d.getDate())}.${pad(d.getMonth() + 1)}.${d.getFullYear()} ${pad(d.getHours())}:${pad(d.getMinutes())}`
+    }
+    return h(
+      'div',
+      { class: 'small text-danger fw-semibold', title: 'Счётчик снимается по PJL (порт 9100) или отвечает веб, а SNMP молчит' },
+      `принтер в сети, но не отвечает по SNMP — нужна перезагрузка${tail}`
+    )
+  }
   if (row.no_data) {
     return h('div', { class: 'small text-danger fst-italic' }, 'нет данных опроса')
   }

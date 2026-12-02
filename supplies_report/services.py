@@ -18,7 +18,7 @@ from typing import Iterable
 
 from django.utils import timezone
 
-from inventory.models import PageCounter
+from inventory.models import DataSource, HungPrinter, InventoryTask, PageCounter
 
 from .models import ReportGroup, ReportGroupItem
 
@@ -66,6 +66,8 @@ class PrinterRow:
     last_polled_at: datetime | None = None
     is_stale: bool = False
     no_data: bool = False
+    # Данные устарели, но принтер в сети (счётчик по PJL или веб отвечает), молчит только SNMP — нужна перезагрузка
+    needs_reboot: bool = False
 
     @property
     def row_span(self) -> int:
@@ -99,11 +101,37 @@ def _latest_counters_map(printer_ids: list[int]) -> dict[int, PageCounter]:
             task__printer_id__in=printer_ids,
             task__status="SUCCESS",
         )
+        # Счётчик по PJL (порт 9100) приходит без расходников — расходники берём из последнего обычного опроса
+        .exclude(task__data_source=DataSource.PJL)
         .select_related("task")
         .order_by("task__printer_id", "-recorded_at")
         .distinct("task__printer_id")
     )
     return {pc.task.printer_id: pc for pc in counters}
+
+
+def _online_without_snmp(printer_ids: list[int], since) -> dict[int, datetime]:
+    """
+    Принтеры, которые недавно (после since) были в сети, хотя SNMP не отвечает: успешный опрос по PJL
+    или зависший SNMP при живом вебе (HungPrinter). Значение — когда последний раз видели в сети.
+    """
+    if not printer_ids:
+        return {}
+    seen: dict[int, datetime] = dict(
+        InventoryTask.objects.filter(
+            printer_id__in=printer_ids, data_source=DataSource.PJL, status="SUCCESS", task_timestamp__gte=since
+        )
+        .order_by("printer_id", "-task_timestamp")
+        .distinct("printer_id")
+        .values_list("printer_id", "task_timestamp")
+    )
+    for printer_id, checked_at in (
+        HungPrinter.objects.filter(printer_id__in=printer_ids, http_checked_at__gte=since)
+        .exclude(state__in=[HungPrinter.OFFLINE, HungPrinter.RECOVERED])
+        .values_list("printer_id", "http_checked_at")
+    ):
+        seen[printer_id] = max(seen.get(printer_id, checked_at), checked_at)
+    return seen
 
 
 def _build_consumables(counter: PageCounter | None) -> list[ConsumableRow]:
@@ -142,6 +170,7 @@ def build_report_data(group: ReportGroup) -> list[PrinterRow]:
         )
     )
     counters_by_printer = _latest_counters_map([i.printer_id for i in items])
+    online = _online_without_snmp([i.printer_id for i in items], now - threshold)
 
     rows: list[PrinterRow] = []
     for item in items:
@@ -167,9 +196,23 @@ def build_report_data(group: ReportGroup) -> list[PrinterRow]:
                 last_polled_at=last_polled_at,
                 is_stale=is_stale,
                 no_data=no_data,
+                needs_reboot=(is_stale or no_data) and printer.id in online,
             )
         )
     return rows
+
+
+def stale_text(row: "PrinterRow") -> str:
+    """Пометка под расположением: нужна перезагрузка / нет данных / данные от даты; "" — данные свежие."""
+    date = row.last_polled_at.strftime("%d.%m.%Y %H:%M") if row.last_polled_at else ""
+    if row.needs_reboot:
+        tail = f", расходники от {date}" if date else ", расходники неизвестны"
+        return f"принтер в сети, но не отвечает по SNMP — нужна перезагрузка{tail}"
+    if row.no_data:
+        return "нет данных опроса"
+    if row.is_stale and date:
+        return f"данные от {date}"
+    return ""
 
 
 # ─── .eml builder ─────────────────────────────────────────────────────────────
@@ -231,14 +274,8 @@ def _render_html_table(rows: list[PrinterRow]) -> str:
 
     for row in rows:
         span = row.row_span
-        extra = ""
-        if row.no_data:
-            extra = f'<br><span style="{STALE_STYLE}">нет данных опроса</span>'
-        elif row.is_stale and row.last_polled_at is not None:
-            extra = (
-                f'<br><span style="{STALE_STYLE}">данные от '
-                f'{escape(row.last_polled_at.strftime("%d.%m.%Y %H:%M"))}</span>'
-            )
+        note = stale_text(row)
+        extra = f'<br><span style="{STALE_STYLE}">{escape(note)}</span>' if note else ""
 
         location_cell = _multiline_html(row.location) + extra
         additional_cell = _multiline_html(row.additional)
@@ -282,10 +319,9 @@ def _render_text_table(rows: list[PrinterRow]) -> str:
         if row.additional:
             for line in row.additional.splitlines():
                 out.append(f"  {line}")
-        if row.no_data:
-            out.append("  (нет данных опроса)")
-        elif row.is_stale and row.last_polled_at:
-            out.append(f"  (данные от {row.last_polled_at.strftime('%d.%m.%Y %H:%M')})")
+        note = stale_text(row)
+        if note:
+            out.append(f"  ({note})")
         if row.consumables:
             for cr in row.consumables:
                 toner_part = f"тонер {cr.toner_text}" if cr.toner_text else "тонер —"
