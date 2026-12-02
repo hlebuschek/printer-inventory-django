@@ -235,7 +235,14 @@
                       </thead>
                       <tbody>
                         <tr v-for="row in historyData" :key="row.task_timestamp">
-                          <td class="text-nowrap">{{ formatDate(row.task_timestamp) }}</td>
+                          <td class="text-nowrap">
+                            {{ formatDate(row.task_timestamp) }}
+                            <span
+                              v-if="row.data_source === 'PJL'"
+                              class="badge text-bg-warning ms-1"
+                              :title="row.note || 'Счётчик получен по PJL (порт 9100)'"
+                            >9100</span>
+                          </td>
                           <td v-for="col in counterColumns" :key="col.key">
                             {{ formatCounter(row[col.key]) }}
                           </td>

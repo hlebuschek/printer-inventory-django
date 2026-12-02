@@ -128,6 +128,11 @@
                 <i class="bi bi-usb-symbol"></i> USB
               </span>
               <span
+                v-else-if="printer.data_source === 'PJL'"
+                class="badge text-bg-warning"
+                :title="printer.data_note || 'Счётчик получен по PJL (порт 9100), SNMP не ответил'"
+              >9100</span>
+              <span
                 v-else
                 class="match-dot"
                 :class="getMatchRuleClass(printer.last_match_rule)"

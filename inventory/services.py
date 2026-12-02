@@ -16,7 +16,16 @@ from django.conf import settings
 from django.db import transaction
 from django.utils import timezone
 
-from .models import InventoryTask, PageCounter, PollingMethod, Printer, PrinterChangeLog, WebParsingRule
+from . import services_pjl
+from .models import (
+    DataSource,
+    InventoryTask,
+    PageCounter,
+    PollingMethod,
+    Printer,
+    PrinterChangeLog,
+    WebParsingRule,
+)
 from .utils import (
     extract_mac_address,
     extract_page_counters,
@@ -1045,6 +1054,158 @@ def sync_to_monthly_reports(printer, counters):
 # ──────────────────────────────────────────────────────────────────────────────
 
 
+def _store_success(
+    printer,
+    counters: dict,
+    rule,
+    triggered_by: str,
+    channel_layer,
+    start_time,
+    method: str,
+    data_source: str = DataSource.SNMP_LOCAL,
+    note: str = "",
+    pjl_total: Optional[int] = None,
+    reject_reason: str = "",
+) -> Tuple[bool, str]:
+    """
+    Историческая валидация, сохранение счётчиков, договоры, месячные отчёты, WS-уведомление.
+    reject_reason — данные уже отклонены сверкой с PJL (сохраняем как HISTORICAL_INCONSISTENCY).
+    """
+    ip = printer.ip_address
+    # Историческая валидация
+    if reject_reason:
+        historical_valid, historical_error = False, reject_reason
+    else:
+        try:
+            historical_valid, historical_error, validation_rule = validate_against_history(printer, counters)
+        except Exception as e:
+            logger.error(f"Historical validation error for {ip}: {e}", exc_info=True)
+            historical_valid = True
+            historical_error = None
+
+    if not historical_valid:
+        task = InventoryTask.objects.create(
+            printer=printer,
+            status="HISTORICAL_INCONSISTENCY",
+            error_message=historical_error,
+            match_rule=rule,
+            data_source=data_source,
+            note=note,
+            pjl_total=pjl_total,
+        )
+        logger.warning(f"Historical validation failed for {ip}: {historical_error}")
+        update_payload = {
+            "type": "inventory_update",
+            "printer_id": printer.id,
+            "status": "HISTORICAL_INCONSISTENCY",
+            "message": historical_error,
+            "timestamp": int(task.task_timestamp.timestamp() * 1000),
+            "triggered_by": triggered_by,
+        }
+        async_to_sync(channel_layer.group_send)("inventory_updates", update_payload)
+        return False, f"Historical validation failed: {historical_error}"
+
+    # Сохраняем данные
+    task = InventoryTask.objects.create(
+        printer=printer, status="SUCCESS", match_rule=rule, data_source=data_source, note=note, pjl_total=pjl_total
+    )
+    PageCounter.objects.create(task=task, **counters)
+
+    # Обновляем последнее правило
+    if rule and data_source != DataSource.PJL:  # PJL сверяет только серийник — точку правила не трогаем
+        printer.last_match_rule = rule
+        printer.save(update_fields=["last_match_rule"])
+
+    # Динамическое лечение связки с устройством договора (серийник — источник истины)
+    try:
+        reconcile_contract_device_link(printer, triggered_by)
+    except Exception as e:
+        logger.error(f"Ошибка reconcile связки ContractDevice для {ip}: {e}", exc_info=True)
+
+    # АВТОМАТИЧЕСКАЯ СИНХРОНИЗАЦИЯ С MONTHLY REPORT
+    # Обновляем открытые месячные отчёты в реальном времени
+    try:
+        logger.info(
+            f"run_inventory_for_printer: вызываем sync_to_monthly_reports для принтера {printer.id} (triggered_by={triggered_by})"
+        )
+        logger.info(
+            f"  Счетчики для синхронизации: bw_a4={counters.get('bw_a4')}, color_a4={counters.get('color_a4')}, bw_a3={counters.get('bw_a3')}, color_a3={counters.get('color_a3')}"
+        )
+        sync_to_monthly_reports(printer, counters)
+    except Exception as e:
+        logger.error(f"Ошибка синхронизации с monthly_report: {e}", exc_info=True)
+        # Не прерываем выполнение, просто логируем
+
+    # WS-уведомление
+    update_payload = {
+        "type": "inventory_update",
+        "printer_id": printer.id,
+        "status": "SUCCESS",
+        "match_rule": rule if data_source != DataSource.PJL else None,
+        "mac_address": printer.mac_address,  # Отправляем MAC (может быть обновлен)
+        "bw_a3": counters.get("bw_a3"),
+        "bw_a4": counters.get("bw_a4"),
+        "color_a3": counters.get("color_a3"),
+        "color_a4": counters.get("color_a4"),
+        "total": counters.get("total_pages"),
+        "drum_black": counters.get("drum_black"),
+        "drum_cyan": counters.get("drum_cyan"),
+        "drum_magenta": counters.get("drum_magenta"),
+        "drum_yellow": counters.get("drum_yellow"),
+        "toner_black": counters.get("toner_black"),
+        "toner_cyan": counters.get("toner_cyan"),
+        "toner_magenta": counters.get("toner_magenta"),
+        "toner_yellow": counters.get("toner_yellow"),
+        "fuser_kit": counters.get("fuser_kit"),
+        "transfer_kit": counters.get("transfer_kit"),
+        "waste_toner": counters.get("waste_toner"),
+        "timestamp": int(task.task_timestamp.timestamp() * 1000),
+        "triggered_by": triggered_by,
+        "data_source": data_source,
+        "note": note,
+    }
+    async_to_sync(channel_layer.group_send)("inventory_updates", update_payload)
+
+    duration = (timezone.now() - start_time).total_seconds()
+    logger.info(f"✓ Inventory completed for {ip} in {duration:.2f}s (method: {method})")
+
+    return True, "Success"
+
+
+def _pjl_fallback(printer, snmp_error: str, triggered_by: str, channel_layer, start_time) -> Optional[Tuple[bool, str]]:
+    """
+    SNMP не ответил — пробуем снять общий счётчик по PJL (порт 9100), см. services_pjl.
+    None — запасной опрос не применим или не удался (задача FAILED по SNMP уже записана).
+    """
+    if not services_pjl.enabled_for(printer):
+        return None
+    try:
+        counters, note = services_pjl.fallback_counters(printer, snmp_error)
+    except Exception as e:
+        logger.warning(f"PJL fallback error for {printer.ip_address}: {e}", exc_info=True)
+        counters, note = None, f"ошибка: {e}"
+    if counters is None:
+        logger.info(f"PJL fallback skipped for {printer.ip_address}: {note}")
+        # Причину пишем в только что созданную FAILED-задачу SNMP — видно на странице зависших
+        last = InventoryTask.objects.filter(printer=printer).order_by("-pk").values_list("pk", flat=True).first()
+        if last:
+            InventoryTask.objects.filter(pk=last).update(note=f"{services_pjl.SKIP_PREFIX}{note}"[:1000])
+        return None
+    logger.info(f"PJL fallback for {printer.ip_address}: total={counters['total_pages']}")
+    return _store_success(
+        printer,
+        counters,
+        "SN_ONLY",
+        triggered_by,
+        channel_layer,
+        start_time,
+        "PJL",
+        data_source=DataSource.PJL,
+        note=note,
+        pjl_total=counters["total_pages"],
+    )
+
+
 def run_inventory_for_printer(
     printer_id: int, xml_path: Optional[str] = None, triggered_by: str = "manual"
 ) -> Tuple[bool, str]:
@@ -1063,7 +1224,7 @@ def run_inventory_for_printer(
 
     try:
         try:
-            printer = Printer.objects.select_related("organization").get(pk=printer_id)
+            printer = Printer.objects.select_related("organization", "device_model__manufacturer").get(pk=printer_id)
         except Printer.DoesNotExist:
             logger.error(f"Printer {printer_id} not found")
             return False, f"Printer {printer_id} not found"
@@ -1213,7 +1374,10 @@ def run_inventory_for_printer(
                     error_msg = f"GLPI failed: {out}"
                     InventoryTask.objects.create(printer=printer, status="FAILED", error_message=error_msg)
                     logger.error(f"GLPI failed for {ip}: {out}")
-                    return False, error_msg
+                    return _pjl_fallback(printer, error_msg, triggered_by, channel_layer, start_time) or (
+                        False,
+                        error_msg,
+                    )
 
                 xml_candidates = _possible_xml_paths(ip, prefer="inv")
                 xml_path = None
@@ -1227,7 +1391,7 @@ def run_inventory_for_printer(
                     msg = f"XML missing for {ip} after GLPI"
                     InventoryTask.objects.create(printer=printer, status="FAILED", error_message=msg)
                     logger.error(msg)
-                    return False, msg
+                    return _pjl_fallback(printer, msg, triggered_by, channel_layer, start_time) or (False, msg)
 
         # ═══════════════════════════════════════════════════════════════
         # ОБЩАЯ ОБРАБОТКА XML (одинакова для обоих методов)
@@ -1259,6 +1423,11 @@ def run_inventory_for_printer(
                     "triggered_by": triggered_by,
                 },
             )
+            if printer.polling_method == PollingMethod.SNMP:
+                return _pjl_fallback(printer, error_msg, triggered_by, channel_layer, start_time) or (
+                    False,
+                    error_msg,
+                )
             return False, error_msg
 
         # Обновление MAC
@@ -1369,93 +1538,26 @@ def run_inventory_for_printer(
 
         # Извлечение счетчиков
         counters = extract_page_counters(data)
-
-        # Историческая валидация
-        try:
-            historical_valid, historical_error, validation_rule = validate_against_history(printer, counters)
-        except Exception as e:
-            logger.error(f"Historical validation error for {ip}: {e}", exc_info=True)
-            historical_valid = True
-            historical_error = None
-
-        if not historical_valid:
-            task = InventoryTask.objects.create(
-                printer=printer, status="HISTORICAL_INCONSISTENCY", error_message=historical_error, match_rule=rule
-            )
-            logger.warning(f"Historical validation failed for {ip}: {historical_error}")
-            update_payload = {
-                "type": "inventory_update",
-                "printer_id": printer.id,
-                "status": "HISTORICAL_INCONSISTENCY",
-                "message": historical_error,
-                "timestamp": int(task.task_timestamp.timestamp() * 1000),
-                "triggered_by": triggered_by,
-            }
-            async_to_sync(channel_layer.group_send)("inventory_updates", update_payload)
-            return False, f"Historical validation failed: {historical_error}"
-
-        # Сохраняем данные
-        task = InventoryTask.objects.create(printer=printer, status="SUCCESS", match_rule=rule)
-        PageCounter.objects.create(task=task, **counters)
-
-        # Обновляем последнее правило
-        if rule:
-            printer.last_match_rule = rule
-            printer.save(update_fields=["last_match_rule"])
-
-        # Динамическое лечение связки с устройством договора (серийник — источник истины)
-        try:
-            reconcile_contract_device_link(printer, triggered_by)
-        except Exception as e:
-            logger.error(f"Ошибка reconcile связки ContractDevice для {ip}: {e}", exc_info=True)
-
-        # АВТОМАТИЧЕСКАЯ СИНХРОНИЗАЦИЯ С MONTHLY REPORT
-        # Обновляем открытые месячные отчёты в реальном времени
-        try:
-            logger.info(
-                f"run_inventory_for_printer: вызываем sync_to_monthly_reports для принтера {printer.id} (triggered_by={triggered_by})"
-            )
-            logger.info(
-                f"  Счетчики для синхронизации: bw_a4={counters.get('bw_a4')}, color_a4={counters.get('color_a4')}, bw_a3={counters.get('bw_a3')}, color_a3={counters.get('color_a3')}"
-            )
-            sync_to_monthly_reports(printer, counters)
-        except Exception as e:
-            logger.error(f"Ошибка синхронизации с monthly_report: {e}", exc_info=True)
-            # Не прерываем выполнение, просто логируем
-
-        # WS-уведомление
-        update_payload = {
-            "type": "inventory_update",
-            "printer_id": printer.id,
-            "status": "SUCCESS",
-            "match_rule": rule,
-            "mac_address": printer.mac_address,  # Отправляем MAC (может быть обновлен)
-            "bw_a3": counters.get("bw_a3"),
-            "bw_a4": counters.get("bw_a4"),
-            "color_a3": counters.get("color_a3"),
-            "color_a4": counters.get("color_a4"),
-            "total": counters.get("total_pages"),
-            "drum_black": counters.get("drum_black"),
-            "drum_cyan": counters.get("drum_cyan"),
-            "drum_magenta": counters.get("drum_magenta"),
-            "drum_yellow": counters.get("drum_yellow"),
-            "toner_black": counters.get("toner_black"),
-            "toner_cyan": counters.get("toner_cyan"),
-            "toner_magenta": counters.get("toner_magenta"),
-            "toner_yellow": counters.get("toner_yellow"),
-            "fuser_kit": counters.get("fuser_kit"),
-            "transfer_kit": counters.get("transfer_kit"),
-            "waste_toner": counters.get("waste_toner"),
-            "timestamp": int(task.task_timestamp.timestamp() * 1000),
-            "triggered_by": triggered_by,
-        }
-        async_to_sync(channel_layer.group_send)("inventory_updates", update_payload)
-
-        duration = (timezone.now() - start_time).total_seconds()
         method = "WEB" if use_web_parsing else "SNMP"
-        logger.info(f"✓ Inventory completed for {ip} in {duration:.2f}s (method: {method})")
 
-        return True, "Success"
+        # Сверка с общим счётчиком по PJL (режим pjl_mode у модели/производителя)
+        pjl_total, reject_reason = None, ""
+        if printer.polling_method == PollingMethod.SNMP:
+            try:
+                pjl_total, reject_reason = services_pjl.crosscheck(printer, counters)
+            except Exception as e:
+                logger.warning(f"PJL crosscheck error for {ip}: {e}", exc_info=True)
+        return _store_success(
+            printer,
+            counters,
+            rule,
+            triggered_by,
+            channel_layer,
+            start_time,
+            method,
+            pjl_total=pjl_total,
+            reject_reason=reject_reason,
+        )
 
     except Exception as e:
         ip_safe = getattr(printer, "ip_address", f"id={printer_id}") if printer else f"id={printer_id}"

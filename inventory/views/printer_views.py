@@ -227,6 +227,8 @@ def history_view(request, pk):
                 {
                     "task_timestamp": localtime(t.task_timestamp).strftime("%Y-%m-%dT%H:%M:%S"),
                     "match_rule": t.match_rule,
+                    "data_source": t.data_source,
+                    "note": t.note,
                     "status": t.status,
                     "status_display": t.get_status_display(),
                     "bw_a4": c.bw_a4 if c else None,

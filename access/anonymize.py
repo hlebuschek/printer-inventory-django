@@ -68,7 +68,7 @@ SPEC: Dict[str, Dict[str, str]] = {
         "web_password": "wipe",
         "http_note": "wipe",
     },
-    "inventory_inventorytask": {"error_message": "scrub", "agent_id": "map:agent"},
+    "inventory_inventorytask": {"error_message": "scrub", "agent_id": "map:agent", "note": "scrub"},
     "inventory_pagecounter": {
         c: "keep"
         for c in (

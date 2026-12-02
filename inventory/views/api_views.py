@@ -193,6 +193,7 @@ def api_printers(request):
                 "last_match_rule": p.last_match_rule,
                 "connection_type": p.connection_type,
                 "data_source": task.data_source if task else None,
+                "data_note": task.note if task else "",
                 "agent_hostname": (
                     agent_hostname_by_id.get(task.agent_id)
                     if task and task.data_source == "USB_AGENT" and task.agent_id
@@ -316,6 +317,7 @@ def api_printer(request, pk):
         "connection_type": printer.connection_type,
         "usb_identifier": printer.usb_identifier or "",
         "data_source": task.data_source if task else None,
+        "data_note": task.note if task else "",
         "agent_hostname": agent_hostname,
         # Счетчики страниц
         "bw_a4": counter.bw_a4 if counter else "-",
