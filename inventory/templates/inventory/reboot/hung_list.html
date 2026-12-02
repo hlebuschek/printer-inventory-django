@@ -140,6 +140,11 @@
               </div>
             {% endif %}
             {% if hp.pjl_panel %}<div class="text-warning-emphasis" title="Сообщения на панели принтера по PJL">Панель: {{ hp.pjl_panel }}</div>{% endif %}
+            {% if hp.pjl_trust and not hp.pjl_trust.trusted and not hp.pjl_skip %}
+              <div class="{% if hp.pjl_trust.mismatch %}text-danger{% else %}text-muted{% endif %}" title="Счётчик по PJL используется, только если совпадал с SNMP в последних {{ hp.pjl_trust.needed }} успешных опросах">
+                PJL {{ hp.pjl_trust.text|truncatechars:90 }}
+              </div>
+            {% endif %}
           </td>
           <td class="small text-nowrap">
             {% if hp.http_ok %}<span class="text-success">да</span>{% elif hp.http_code %}<span class="text-warning" title="{{ hp.http_note }}">HTTP {{ hp.http_code }}</span>{% elif hp.http_ok is None %}—{% else %}<span class="text-danger" title="{{ hp.http_note }}">нет</span>{% endif %}

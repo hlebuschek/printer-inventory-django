@@ -413,10 +413,15 @@ def validate_against_history(printer, new_counters):
         tuple: (is_valid: bool, error_message: str, validation_rule: str)
     """
 
-    from .models import InventoryTask, PageCounter
+    from .models import DataSource, InventoryTask, PageCounter
 
-    # Получаем последние 5 успешных записей для анализа паттерна
-    recent_tasks = InventoryTask.objects.filter(printer=printer, status="SUCCESS").order_by("-task_timestamp")[:5]
+    # Последние 5 успешных записей для анализа паттерна. Счётчик по PJL (порт 9100) — не ответ SNMP
+    # и может считать иначе: если он попал в историю завышенным, правильный SNMP не должен отклоняться.
+    recent_tasks = (
+        InventoryTask.objects.filter(printer=printer, status="SUCCESS")
+        .exclude(data_source=DataSource.PJL)
+        .order_by("-task_timestamp")[:5]
+    )
 
     if not recent_tasks.exists():
         # Нет истории - принимаем данные

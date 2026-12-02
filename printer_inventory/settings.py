@@ -872,6 +872,9 @@ HTTP_CHECK = os.getenv("HTTP_CHECK", "True").strip().lower() == "true"
 PJL_ENABLED = os.getenv("PJL_ENABLED", "True").strip().lower() == "true"
 # Допустимое расхождение SNMP (A4+A3) и PJL, страниц: принтер мог печатать между двумя запросами
 PJL_CROSSCHECK_TOLERANCE = int(os.getenv("PJL_CROSSCHECK_TOLERANCE", "50"))
+# Сколько последних успешных SNMP-опросов подряд PJL должен совпасть с SNMP, чтобы ему доверять
+# (отклонять SNMP по сверке и снимать счётчик по PJL, когда SNMP молчит)
+PJL_TRUST_SAMPLES = int(os.getenv("PJL_TRUST_SAMPLES", "3"))
 POLL_INTERVAL_MINUTES = int(os.getenv("POLL_INTERVAL_MINUTES", "60"))
 
 # ═══════════════════════════════════════════════════════════════
