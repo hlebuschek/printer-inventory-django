@@ -22,8 +22,26 @@ class City(models.Model):
         return self.name
 
 
+class PjlMode(models.TextChoices):
+    """Опрос по PJL (порт 9100), см. inventory/services_pjl.py."""
+
+    OFF = "off", "Выключен"
+    COLLECT = "collect", "Только собирать счётчик"
+    CHECK = "check", "Сверка с SNMP + запасной опрос"
+
+
+PJL_MODE_HELP = (
+    "Выключен — порт 9100 не трогаем. Только собирать — при каждом SNMP-опросе читаем общий счётчик по PJL "
+    "и сохраняем для статистики, на опрос не влияет. Сверка — расхождение с SNMP больше допуска отклоняет опрос, "
+    "а если SNMP не ответил, счётчик A4-аппарата снимается по PJL. Устройство без PJL может напечатать запрос как текст."
+)
+
+
 class Manufacturer(models.Model):
     name = models.CharField("Производитель", max_length=128, unique=True)
+    pjl_mode = models.CharField(
+        "Опрос по PJL (9100)", max_length=10, choices=PjlMode.choices, default=PjlMode.OFF, help_text=PJL_MODE_HELP
+    )
 
     class Meta:
         verbose_name = "Производитель"
@@ -45,6 +63,17 @@ class DeviceModel(models.Model):
     has_network_port = models.BooleanField(
         "Наличие сетевого порта", default=False, db_index=True, help_text="Устройство имеет встроенный сетевой порт"
     )
+    pjl_mode = models.CharField(
+        "Опрос по PJL (9100)",
+        max_length=10,
+        choices=PjlMode.choices,
+        blank=True,
+        default="",
+        help_text="Пусто — как у производителя. " + PJL_MODE_HELP,
+    )
+
+    def effective_pjl_mode(self) -> str:
+        return self.pjl_mode or self.manufacturer.pjl_mode
 
     class Meta:
         verbose_name = "Модель оборудования"

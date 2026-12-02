@@ -25,6 +25,7 @@ from django.utils import timezone
 
 from .models import (
     ConnectionType,
+    DataSource,
     HungPrinter,
     InventoryTask,
     PollingMethod,
@@ -88,7 +89,12 @@ def _snmp_error_q(prefix="") -> Q:
 def _polled_printers(since):
     """Активные сетевые принтеры с SNMP-опросом и признаками за окно since..сейчас."""
     window = InventoryTask.objects.filter(printer=OuterRef("pk"), task_timestamp__gte=since)
-    last_task = InventoryTask.objects.filter(printer=OuterRef("pk")).order_by("-task_timestamp")
+    # Счётчик, снятый по PJL (порт 9100), — не ответ SNMP: принтер остаётся зависшим
+    last_task = (
+        InventoryTask.objects.filter(printer=OuterRef("pk"))
+        .exclude(data_source=DataSource.PJL)
+        .order_by("-task_timestamp")
+    )
     return (
         Printer.objects.filter(
             is_active=True,
@@ -98,7 +104,7 @@ def _polled_printers(since):
         .annotate(
             polled=Exists(window),
             # SNMP ответил: успех/ошибка валидации или FAILED не из-за SNMP
-            answered=Exists(window.exclude(Q(status="FAILED") & _snmp_error_q())),
+            answered=Exists(window.exclude(data_source=DataSource.PJL).exclude(Q(status="FAILED") & _snmp_error_q())),
             last_success=Subquery(last_task.filter(status="SUCCESS").values("task_timestamp")[:1]),
             last_error_msg=Subquery(last_task.values("error_message")[:1]),
         )
@@ -107,7 +113,11 @@ def _polled_printers(since):
 
 
 def _success_since(printer_id: int, since) -> bool:
-    return InventoryTask.objects.filter(printer_id=printer_id, status="SUCCESS", task_timestamp__gt=since).exists()
+    return (
+        InventoryTask.objects.filter(printer_id=printer_id, status="SUCCESS", task_timestamp__gt=since)
+        .exclude(data_source=DataSource.PJL)
+        .exists()
+    )
 
 
 def detect_hung(now=None) -> Dict:

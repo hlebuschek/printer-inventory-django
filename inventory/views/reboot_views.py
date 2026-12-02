@@ -34,6 +34,7 @@ from ..services_reboot import (
     validate_scenario,
     window_text,
 )
+from .. import services_pjl
 from .. import services_reboot_live as live
 from ..services_reboot_recorder import convert as convert_recording
 
@@ -83,6 +84,7 @@ def _rows(tab):
         hp.cred_source = resolve_credentials(hp.printer, scenario)[2]
         hp.cred_label = CRED_LABELS[hp.cred_source]
         hp.needs_cred = bool(scenario and needs_credentials((scenario.identify_actions or []) + scenario.actions))
+    services_pjl.attach_hung_info(rows)
     return rows
 
 

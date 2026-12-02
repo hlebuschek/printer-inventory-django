@@ -32,6 +32,9 @@ class CityAdmin(admin.ModelAdmin):
 @admin.register(Manufacturer)
 class ManufacturerAdmin(admin.ModelAdmin):
     search_fields = ["name"]
+    list_display = ("name", "pjl_mode")
+    list_editable = ("pjl_mode",)
+    list_filter = ("pjl_mode",)
 
 
 # ─── Картриджи ──────────────────────────────────────────────────────────────────
@@ -90,8 +93,9 @@ class DeviceModelCartridgeInline(admin.TabularInline):
 
 @admin.register(DeviceModel)
 class DeviceModelAdmin(admin.ModelAdmin):
-    list_display = ("manufacturer", "name", "device_type", "has_network_port_badge", "cartridges_list")
-    list_filter = ("device_type", "manufacturer", "has_network_port")
+    list_display = ("manufacturer", "name", "device_type", "has_network_port_badge", "pjl_mode", "cartridges_list")
+    list_editable = ("pjl_mode",)
+    list_filter = ("device_type", "manufacturer", "has_network_port", "pjl_mode")
     search_fields = ("name", "manufacturer__name")
     inlines = [DeviceModelCartridgeInline]  # ДОБАВЛЯЕМ ИНЛАЙН
 

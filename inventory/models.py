@@ -49,6 +49,7 @@ class DataSource(models.TextChoices):
     SNMP_LOCAL = "SNMP_LOCAL", "SNMP (локальный GLPI)"
     WEB_SCRAPING = "WEB_SCRAPING", "Web Parsing"
     USB_AGENT = "USB_AGENT", "USB Agent API"
+    PJL = "PJL", "PJL (порт 9100)"
 
 
 class Printer(models.Model):
@@ -243,6 +244,18 @@ class InventoryTask(models.Model):
         db_index=True,
         verbose_name="ID агента",
         help_text="Заполняется только для USB-агентов",
+    )
+    pjl_total = models.IntegerField(
+        null=True,
+        blank=True,
+        verbose_name="Счётчик по PJL",
+        help_text="Общий счётчик, прочитанный по PJL (порт 9100) для сверки с SNMP",
+    )
+    note = models.TextField(
+        blank=True,
+        default="",
+        verbose_name="Пометка",
+        help_text="Как получены данные, если не обычным способом (например, счётчик по PJL)",
     )
 
     class Meta:

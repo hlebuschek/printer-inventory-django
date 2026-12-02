@@ -866,6 +866,12 @@ else:
     GLPI_USE_SUDO = False
 
 HTTP_CHECK = os.getenv("HTTP_CHECK", "True").strip().lower() == "true"
+
+# Опрос по PJL (порт 9100): режим задаётся у производителя / модели (pjl_mode в админке справочников),
+# см. inventory/services_pjl.py. PJL_ENABLED=False — аварийно выключить для всех.
+PJL_ENABLED = os.getenv("PJL_ENABLED", "True").strip().lower() == "true"
+# Допустимое расхождение SNMP (A4+A3) и PJL, страниц: принтер мог печатать между двумя запросами
+PJL_CROSSCHECK_TOLERANCE = int(os.getenv("PJL_CROSSCHECK_TOLERANCE", "50"))
 POLL_INTERVAL_MINUTES = int(os.getenv("POLL_INTERVAL_MINUTES", "60"))
 
 # ═══════════════════════════════════════════════════════════════

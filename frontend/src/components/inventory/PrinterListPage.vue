@@ -558,6 +558,8 @@ onMounted(() => {
           counters: updatedCounters,
           last_date: formattedDate,
           last_match_rule: data.match_rule ?? oldPrinter.last_match_rule,  // Обновляем правило (круглышок)
+          data_source: data.data_source ?? oldPrinter.data_source,  // PJL — пометка «9100»
+          data_note: data.note ?? oldPrinter.data_note,
         }
 
         // Заменяем объект целиком для корректной реактивности Vue 3

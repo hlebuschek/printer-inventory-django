@@ -32,6 +32,23 @@ HUNG_COLUMNS = [
     ("Учётка", 16, lambda h: h.cred_label),
     ("Последний успешный опрос", 18, lambda h: _naive(h.last_success_at)),
     ("Последняя ошибка опроса", 50, lambda h: h.last_error),
+    (
+        "PJL: режим",
+        14,
+        lambda h: getattr(h, "pjl_mode_label", ""),
+    ),
+    (
+        "PJL: счётчик",
+        12,
+        lambda h: h.pjl_ok.pjl_total if getattr(h, "pjl_ok", None) else None,
+    ),
+    (
+        "PJL: снят",
+        18,
+        lambda h: _naive(h.pjl_ok.task_timestamp) if getattr(h, "pjl_ok", None) else None,
+    ),
+    ("PJL: панель", 40, lambda h: getattr(h, "pjl_panel", "")),
+    ("PJL: почему не снять", 40, lambda h: getattr(h, "pjl_skip", "")),
     ("Веб отвечает", 10, lambda h: _yes_no(h.http_ok)),
     ("Веб: код ответа", 10, lambda h: h.http_code),
     ("Веб: заголовок или ошибка", 40, lambda h: h.http_note),
