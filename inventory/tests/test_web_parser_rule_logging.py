@@ -42,6 +42,19 @@ class WebParsingRuleLoggingTests(TestCase):
             "/inventory/api/web-parser/save-rule/", data=json.dumps(payload), content_type="application/json"
         )
 
+    def test_regex_from_frontend_is_saved(self):
+        # фронтенд шлёт regex_pattern; раньше сохранялось только поле «regex» и regex терялся
+        self._post_rule(
+            {
+                "printer_id": self.printer.id,
+                "field_name": "counter",
+                "url_path": "/",
+                "xpath": "//td",
+                "regex_pattern": r"(\d+)",
+            }
+        )
+        self.assertEqual(WebParsingRule.objects.get(printer=self.printer).regex_pattern, r"(\d+)")
+
     def test_create_rule_logged(self):
         response = self._post_rule(
             {"printer_id": self.printer.id, "field_name": "counter", "url_path": "/status", "xpath": "//td"}

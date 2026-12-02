@@ -369,10 +369,11 @@ def execute_web_parsing(printer, rules: list, trace: Optional[list] = None) -> T
 
             try:
                 url = display_url
+                parsed_base = urlparse(display_url)
 
                 # Аутентификация если нужна
                 if printer.web_username:
-                    from urllib.parse import urlparse, urlunparse
+                    from urllib.parse import urlunparse
 
                     parsed = urlparse(display_url)
                     url = urlunparse(
@@ -386,6 +387,12 @@ def execute_web_parsing(printer, rules: list, trace: Optional[list] = None) -> T
                         )
                     )
 
+                # Для записанных кликами правил: open — путь на этом аппарате, {username}/{password} — учётка
+                action_ctx = {
+                    "base_url": f"{parsed_base.scheme}://{parsed_base.netloc}",
+                    "username": printer.web_username or "",
+                    "password": printer.web_password or "",
+                }
                 # Правила с действиями мутируют DOM (клики, ввод), поэтому им нужна
                 # свежая загрузка страницы. Правила без действий выполняем первыми
                 # на одной общей загрузке.
@@ -407,7 +414,7 @@ def execute_web_parsing(printer, rules: list, trace: Optional[list] = None) -> T
                         # Выполняем цепочку действий если есть
                         if actions:
                             for action in actions:
-                                execute_action(driver, action)
+                                execute_action(driver, action, action_ctx)
                             fresh_page = False
 
                         # Парсим значение
@@ -597,37 +604,104 @@ def get_selector_type(selector):
     return By.CSS_SELECTOR
 
 
-def execute_action(driver, action: dict):
-    """Выполняет действие в браузере"""
+def _find(driver, selector: str, alt=(), clickable: bool = False):
+    """Элемент по селектору; не нашёлся — по запасным (их пишет запись кликами / Chrome Recorder)."""
+    from selenium.common.exceptions import TimeoutException
+
+    candidates = [selector] + [a for a in (alt or []) if a and a != selector]
+    last = None
+    for n, sel in enumerate(candidates):
+        locator = (get_selector_type(sel), sel)
+        cond = EC.element_to_be_clickable(locator) if clickable else EC.presence_of_element_located(locator)
+        try:
+            return WebDriverWait(driver, 15 if n == 0 else 3).until(cond)
+        except TimeoutException as e:
+            last = e
+    raise last
+
+
+def _alert_open(driver) -> bool:
+    try:
+        driver.switch_to.alert  # noqa: B018
+        return True
+    except Exception:
+        return False
+
+
+ACTION_KEYS = {"Enter": "ENTER", "Tab": "TAB", "Escape": "ESCAPE", "Space": "SPACE"}
+
+
+def execute_action(driver, action: dict, ctx: Optional[Dict[str, str]] = None):
+    """
+    Выполняет действие в браузере.
+
+    Типы: click, send_keys, wait (как раньше) и для записанных кликами правил — open (путь на том же
+    аппарате), switch_frame (name/id, index:N, XPath, default, parent), key (Enter/Tab/Escape/Space),
+    accept_alert. В send_keys {username}/{password} подставляются из учётки принтера (ctx).
+    parse — не действие, а описание правила для интерфейса: пропускаем.
+    """
 
     import time
 
+    from selenium.webdriver.common.keys import Keys
+
+    ctx = ctx or {}
     action_type = action.get("type")
     selector = action.get("selector")
     value = action.get("value", "")
     wait = action.get("wait", 1)
+    alt = action.get("alt") or []
 
     if action_type == "click":
-        selector_type = get_selector_type(selector)
-        element = WebDriverWait(driver, 15).until(EC.element_to_be_clickable((selector_type, selector)))
+        element = _find(driver, selector, alt, clickable=True)
         element.click()
         time.sleep(wait)
 
-        try:
-            WebDriverWait(driver, 5).until(
-                lambda d: d.execute_script('return typeof jQuery === "undefined" || jQuery.active === 0')
-            )
-        except Exception:
-            pass
+        # При открытом confirm()/alert() любой execute_script закрывает диалог «Отмена» —
+        # следующий шаг «Подтвердить диалог» уже нечего было бы подтверждать
+        if not _alert_open(driver):
+            try:
+                WebDriverWait(driver, 5).until(
+                    lambda d: d.execute_script('return typeof jQuery === "undefined" || jQuery.active === 0')
+                )
+            except Exception:
+                pass
 
     elif action_type == "send_keys":
-        selector_type = get_selector_type(selector)
-        element = WebDriverWait(driver, 15).until(EC.presence_of_element_located((selector_type, selector)))
+        element = _find(driver, selector, alt)
         element.clear()
-        element.send_keys(value)
+        text = (
+            str(value).replace("{username}", ctx.get("username") or "").replace("{password}", ctx.get("password") or "")
+        )
+        element.send_keys(text)
         time.sleep(wait)
 
     elif action_type == "wait":
+        time.sleep(wait)
+
+    elif action_type == "open":
+        driver.get((ctx.get("base_url") or "") + action.get("path", "/"))
+        time.sleep(wait)
+
+    elif action_type == "switch_frame":
+        if selector in ("", None, "default"):
+            driver.switch_to.default_content()
+        elif selector == "parent":
+            driver.switch_to.parent_frame()
+        elif selector.startswith("index:"):
+            driver.switch_to.frame(int(selector[6:]))
+        elif re.fullmatch(r"[\w-]+", selector):
+            driver.switch_to.frame(selector)  # name или id фрейма
+        else:
+            driver.switch_to.frame(driver.find_element(get_selector_type(selector), selector))
+        time.sleep(wait)
+
+    elif action_type == "key":
+        driver.switch_to.active_element.send_keys(getattr(Keys, ACTION_KEYS[action["key"]]))
+        time.sleep(wait)
+
+    elif action_type == "accept_alert":
+        WebDriverWait(driver, int(action.get("timeout") or 10)).until(EC.alert_is_present()).accept()
         time.sleep(wait)
 
 

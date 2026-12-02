@@ -98,6 +98,31 @@
           />
         </div>
 
+        <ul class="nav nav-tabs mb-2">
+          <li class="nav-item">
+            <a href="#" class="nav-link" :class="{ active: previewMode === 'live' }" @click.prevent="previewMode = 'live'">
+              <i class="bi bi-cursor me-1"></i>Запись кликами
+            </a>
+          </li>
+          <li class="nav-item">
+            <a href="#" class="nav-link" :class="{ active: previewMode === 'proxy' }" @click.prevent="previewMode = 'proxy'">
+              Через прокси (старый способ)
+            </a>
+          </li>
+        </ul>
+
+        <WebParserLiveRecorder
+          v-if="previewMode === 'live'"
+          :printer-id="printerId"
+          :protocol="config.protocol"
+          :url-path="config.urlPath"
+          :username="config.requiresAuth ? config.username : ''"
+          :password="config.requiresAuth ? config.password : ''"
+          :existing-rules="existingRules"
+          @saved="loadRules"
+        />
+
+        <template v-else>
         <!-- Load Page Button -->
         <div class="button-group">
           <button
@@ -169,6 +194,7 @@
             </div>
           </div>
         </div>
+        </template>
       </div>
 
       <!-- Right Panel: Rule Editor & List -->
@@ -780,6 +806,7 @@
 import { ref, reactive, computed, onMounted, inject } from 'vue'
 import { useToast } from '../../composables/useToast'
 import ToastContainer from '../common/ToastContainer.vue'
+import WebParserLiveRecorder from './WebParserLiveRecorder.vue'
 
 const props = defineProps({
   printerId: {
@@ -819,6 +846,8 @@ const ruleEditor = reactive({
   editId: null
 })
 
+// «Запись кликами» по скриншоту живого браузера; прокси в iframe — прежний способ
+const previewMode = ref('live')
 const currentHtml = ref('')
 const currentUrl = ref('')
 const finalUrl = ref('')
@@ -1211,7 +1240,11 @@ function getActionTypeLabel(type) {
     click: 'Клик',
     send_keys: 'Ввод',
     wait: 'Ожидание',
-    parse: 'Парсинг'
+    parse: 'Парсинг',
+    open: 'Открыть',
+    switch_frame: 'Фрейм',
+    key: 'Клавиша',
+    accept_alert: 'Подтвердить диалог'
   }
   return labels[type] || type
 }
@@ -1229,6 +1262,9 @@ function getActionDescription(action) {
   if (action.type === 'parse') {
     return `${action.xpath}${action.regex ? ' (regex: ' + action.regex + ')' : ''}`
   }
+  if (action.type === 'open') return action.path
+  if (action.type === 'switch_frame') return action.selector || 'основная страница'
+  if (action.type === 'key') return action.key
   return ''
 }
 

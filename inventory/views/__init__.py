@@ -111,6 +111,7 @@ from .web_parser_views import (
     save_web_parsing_rule,
     test_all_rules,
     test_xpath,
+    web_parser_live,
 )
 from .web_parser_vue_view import (
     update_polling_method,
@@ -155,6 +156,7 @@ __all__ = [
     "fetch_page",
     "proxy_page",
     "execute_action",
+    "web_parser_live",
     "export_printer_xml",
     "get_templates",
     "get_all_templates",

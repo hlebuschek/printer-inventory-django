@@ -90,7 +90,7 @@ if (el.id) cands.push('//*[@id="' + el.id + '"]');
 const name = el.getAttribute('name');
 if (name) cands.push('//' + tag + '[@name="' + name + '"]');
 const text = (el.innerText || '').trim();
-if (text && text.length <= 40 && !text.includes('"') && !['serial', 'mac'].includes(mode))
+if (text && text.length <= 40 && !text.includes('"') && !['serial', 'mac', 'value'].includes(mode))
   cands.push('//' + tag + '[normalize-space(.)="' + text + '"]');
 const value = el.getAttribute('value');
 if (value && ['input', 'button'].includes(tag) && !value.includes('"')) cands.push('//' + tag + '[@value="' + value + '"]');
@@ -353,6 +353,24 @@ def act(sess: "LiveSession", mode: str, x: float, y: float, text: str = "", forc
                     if expected
                     else f"MAC на странице {found[0]}; в карточке MAC не заполнен — у такого аппарата шаг пропустится"
                 )
+        elif mode == "value":
+            # Веб-парсер: значение для правила. Шаг не пишем — правило = шаги до этой страницы + XPath
+            from .web_parser import extract_numeric_value
+
+            value = (info["text"] or "").strip()
+            pick = {"text": value[:200], "xpath": sel, "alt": alt}
+            try:
+                pick["number"] = extract_numeric_value(value)
+            except Exception:
+                pick["number"] = None
+            res_steps = _frame_steps(sess, path)
+            return {
+                "ok": bool(value),
+                "steps": res_steps,
+                "pick": pick,
+                "message": f"Значение «{value[:60]}»" if value else "у элемента нет текста — щёлкните по самому числу",
+                **snapshot(sess),
+            }
         elif mode == "reboot":
             steps.append({"type": "click", "selector": sel, "alt": alt, "wait": 3, "reboot": True})
             message = (
