@@ -8,7 +8,7 @@ from lxml import html
 
 from django.contrib.auth.decorators import login_required, permission_required
 from django.db import models
-from django.http import HttpResponse, JsonResponse
+from django.http import Http404, HttpResponse, JsonResponse
 from django.shortcuts import get_object_or_404
 from django.views.decorators.http import require_http_methods, require_POST
 
@@ -80,7 +80,8 @@ def save_web_parsing_rule(request):
     rule.url_path = url_path
     rule.field_name = data["field_name"]
     rule.xpath = data.get("xpath", "")
-    rule.regex_pattern = data.get("regex", "")
+    # фронтенд шлёт regex_pattern; «regex» — старое имя (шаблоны, API)
+    rule.regex_pattern = data.get("regex_pattern", data.get("regex", "")) or ""
     rule.regex_replacement = data.get("regex_replacement", "")
     rule.is_calculated = data.get("is_calculated", False)
     # Фронтенд отправляет selected_rules, сохраняем в source_rules
@@ -863,3 +864,69 @@ def delete_template(request, template_id):
     template.delete()
 
     return JsonResponse({"success": True, "message": "Шаблон удален"})
+
+
+@login_required
+@permission_required("inventory.access_inventory_app", raise_exception=True)
+@permission_required("inventory.manage_web_parsing", raise_exception=True)
+@require_POST
+def web_parser_live(request):
+    """
+    Запись правил кликами по скриншоту (живая сессия Selenium, как в конструкторе сценария перезагрузки).
+    op: start | act | alert | nav | stop. В режиме act/mode=value возвращается pick — текст и XPath
+    значения; правило из него (шаги до страницы + XPath) сохраняет фронтенд через save-rule.
+    """
+    from .. import services_reboot_live as live
+    from ..web_parser import short_error
+
+    try:
+        data = json.loads(request.body or "{}")
+    except ValueError:
+        data = {}
+    op = data.get("op")
+    try:
+        if op == "start":
+            printer = get_object_or_404(Printer, pk=data.get("printer_id"))
+            path = data.get("url_path") or "/"
+            if not path.startswith("/"):
+                raise ValueError("путь должен начинаться с /")
+            # учётка со страницы, иначе — сохранённая у принтера (её же подставит опрос)
+            username = data.get("username") or printer.web_username or ""
+            password = data.get("password") or (printer.web_password or "" if username == printer.web_username else "")
+            sess = live.start(
+                request.user.id,
+                printer,
+                {"protocol": data.get("protocol") or "http", "start_path": path},
+                username,
+                password,
+                "parser",
+            )
+            return JsonResponse({"ok": True, "sid": sess.id, "username": username, **live.snapshot(sess)})
+        if op == "stop":
+            live.stop(data.get("sid") or "", request.user.id)
+            return JsonResponse({"ok": True})
+        sess = live.get(data.get("sid") or "", request.user.id)
+        if sess is None:
+            return JsonResponse({"error": "сессия записи закрыта (10 минут без действий) — начните заново"}, status=410)
+        if op == "act":
+            res = live.act(
+                sess,
+                data.get("mode") or "click",
+                float(data["x"]),
+                float(data["y"]),
+                data.get("text") or "",
+                force=bool(data.get("force")),
+            )
+        elif op == "alert":
+            res = live.answer_alert(sess, bool(data.get("accept")))
+        elif op == "nav":
+            res = live.navigate(sess, data.get("action") or "", data.get("url_path") or "/")
+        else:
+            return JsonResponse({"error": f"неизвестная операция {op}"}, status=400)
+        return JsonResponse(res)
+    except (ValueError, KeyError) as e:
+        return JsonResponse({"error": str(e)}, status=400)
+    except Http404:
+        return JsonResponse({"error": "принтер не найден"}, status=404)
+    except Exception as e:
+        return JsonResponse({"error": short_error(e)}, status=502)

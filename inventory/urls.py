@@ -86,6 +86,7 @@ urlpatterns = [
     path("api/web-parser/fetch-page/", views.fetch_page, name="fetch_page"),
     path("api/web-parser/proxy-page/", views.proxy_page, name="proxy_page"),
     path("api/web-parser/execute-action/", views.execute_action, name="execute_action"),
+    path("api/web-parser/live/", views.web_parser_live, name="web_parser_live"),
     # Экспорт XML из веб-парсинга
     path("<int:printer_id>/web-parser/export-xml/", views.export_printer_xml, name="export_printer_xml"),
     path("api/web-parser/templates/", views.get_templates, name="get_templates"),
