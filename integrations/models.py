@@ -494,3 +494,38 @@ class OkdeskEquipment(models.Model):
 
     def __str__(self):
         return f"{self.model_name or 'оборудование'} s/n {self.serial_number} ({self.instance.provider_name})"
+
+
+class OkdeskContactLink(models.Model):
+    """
+    Контакт пользователя в Okdesk подрядчика.
+
+    Подставляется контактным лицом (contact_id) в заявки, которые создаёт ключ
+    сотрудника. Находится автоматически по email/ФИО при первой заявке;
+    при несовпадении можно вписать вручную в админке.
+    """
+
+    instance = models.ForeignKey(
+        OkdeskInstance,
+        on_delete=models.CASCADE,
+        related_name="contact_links",
+        verbose_name="Инстанс Okdesk",
+    )
+    user = models.ForeignKey(
+        settings.AUTH_USER_MODEL,
+        on_delete=models.CASCADE,
+        related_name="okdesk_contact_links",
+        verbose_name="Пользователь",
+    )
+    contact_id = models.PositiveIntegerField(verbose_name="ID контакта в Okdesk")
+    updated_at = models.DateTimeField(auto_now=True, verbose_name="Обновлено")
+
+    class Meta:
+        verbose_name = "Контакт Okdesk пользователя"
+        verbose_name_plural = "Контакты Okdesk пользователей"
+        constraints = [
+            models.UniqueConstraint(fields=["instance", "user"], name="uniq_okdeskcontactlink_instance_user"),
+        ]
+
+    def __str__(self):
+        return f"{self.user} -> контакт {self.contact_id} ({self.instance.provider_name})"

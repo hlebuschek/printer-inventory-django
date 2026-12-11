@@ -4,7 +4,7 @@ from django.utils.safestring import mark_safe
 
 from django import forms
 
-from .models import GLPISync, IntegrationLog, OkdeskEquipment, OkdeskInstance, OkdeskIssue
+from .models import GLPISync, IntegrationLog, OkdeskContactLink, OkdeskEquipment, OkdeskInstance, OkdeskIssue
 
 
 @admin.register(GLPISync)
@@ -236,3 +236,14 @@ class OkdeskEquipmentAdmin(admin.ModelAdmin):
 
     def has_change_permission(self, request, obj=None):
         return False
+
+
+@admin.register(OkdeskContactLink)
+class OkdeskContactLinkAdmin(admin.ModelAdmin):
+    """Пользователь -> контакт в Okdesk подрядчика (для заявок ключом сотрудника). Ручная правка — для несовпавших."""
+
+    list_display = ("user", "instance", "contact_id", "updated_at")
+    list_filter = ("instance",)
+    search_fields = ("user__username", "user__last_name", "user__email")
+    list_select_related = ("user", "instance__service_provider")
+    autocomplete_fields = ("user",)

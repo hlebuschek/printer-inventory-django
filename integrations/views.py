@@ -51,6 +51,8 @@ from .glpi.services import (
     get_last_sync_for_device,
 )
 from .models import OkdeskEquipment, OkdeskInstance, OkdeskIssue
+from .services_okdesk_issue import MODE_STAFF, has_staff_token, okdesk_errors_text
+from .services_okdesk_issue import create_issue as create_okdesk_issue_with_fallback
 from .services_okdesk_send import redact_okdesk_token
 
 logger = logging.getLogger(__name__)
@@ -274,7 +276,11 @@ def get_okdesk_issues(request, device_id):
 
     # Инстанс Okdesk подрядчика устройства; токен нужен именно для него
     instance = getattr(device.service_provider, "okdesk_instance", None) if device.service_provider else None
-    has_token = bool(instance and UserOkdeskToken.objects.filter(user=request.user, instance=instance).exists())
+    # Подать заявку можно личным токеном или служебным ключом сотрудника инстанса
+    has_token = bool(
+        instance
+        and (has_staff_token(instance) or UserOkdeskToken.objects.filter(user=request.user, instance=instance).exists())
+    )
 
     # Телефон и ФИО пользователя для подписи
     from access.models import UserProfile
@@ -365,22 +371,6 @@ def _render_issue_custom_params(instance, ctx: dict) -> dict:
     return params
 
 
-def _okdesk_errors_text(resp) -> str:
-    """Достаёт человекочитаемый текст из тела ошибки Okdesk ({"errors": ...})."""
-    try:
-        errors = resp.json().get("errors")
-    except Exception:
-        return ""
-    if isinstance(errors, dict):
-        parts = []
-        for v in errors.values():
-            parts.extend(v if isinstance(v, list) else [str(v)])
-        return "; ".join(parts)
-    if isinstance(errors, list):
-        return "; ".join(str(e) for e in errors)
-    return str(errors or "")
-
-
 @login_required
 @create_okdesk_issue_schema
 @permission_required("integrations.create_okdesk_issue")
@@ -388,7 +378,8 @@ def _okdesk_errors_text(resp) -> str:
 @ensure_csrf_cookie
 def create_okdesk_issue(request):
     """
-    Создаёт заявку в Okdesk через API с токеном пользователя.
+    Создаёт заявку в Okdesk: ключом сотрудника инстанса, если он задан, иначе личным
+    токеном пользователя (порядок и фолбэки — integrations.services_okdesk_issue).
 
     POST /integrations/okdesk/create-issue/
     Body: {"device_id": 123, "cartridge": "...", "service_type": "Обслуживание", "comment": "..."}
@@ -445,9 +436,9 @@ def create_okdesk_issue(request):
             status=503,
         )
 
-    try:
-        token_obj = UserOkdeskToken.objects.get(user=request.user, instance=instance)
-    except UserOkdeskToken.DoesNotExist:
+    # Личный токен обязателен, только если у инстанса нет ключа сотрудника
+    token_obj = UserOkdeskToken.objects.select_related("user").filter(user=request.user, instance=instance).first()
+    if token_obj is None and not has_staff_token(instance):
         return JsonResponse(
             {
                 "ok": False,
@@ -553,31 +544,33 @@ def create_okdesk_issue(request):
     if custom_params:
         issue_payload["custom_parameters"] = custom_params
 
-    # Привязываем заявку к позиции справочника оборудования подрядчика
-    # (локальная копия обновляется задачей sync_okdesk_equipment) — у них
-    # заработают фильтры по оборудованию, а модель/адрес подтянутся из карточки
+    # Карточка справочника оборудования подрядчика (локальная копия обновляется
+    # задачей sync_okdesk_equipment): у подрядчика заработают фильтры по оборудованию,
+    # а модель/адрес подтянутся из карточки. Порядок отправки — services_okdesk_issue
+    equipment = None
     if device.serial_number:
         equipment = OkdeskEquipment.objects.filter(
             instance=instance, serial_number__iexact=device.serial_number.strip()
         ).first()
-        if equipment:
-            issue_payload["equipment_ids"] = [equipment.equipment_id]
-            # Площадка из карточки оборудования. Поле принимается только при
-            # создании под именем maintenance_entity_id, а в GET /issues/{id}
-            # возвращается как service_object_id (проверено заявкой #77)
-            maintenance_entity_id = (equipment.raw_data.get("maintenance_entity") or {}).get("id")
-            if maintenance_entity_id:
-                issue_payload["maintenance_entity_id"] = maintenance_entity_id
 
     # Отправляем в Okdesk
     try:
-        resp = requests.post(
-            f"{instance.api_url}/issues/",
-            params={"api_token": token_obj.get_token()},
-            json={"issue": issue_payload},
-            verify=instance.verify_ssl,
-            timeout=15,
+        resp, send_mode = create_okdesk_issue_with_fallback(
+            instance, request.user, token_obj, issue_payload, equipment=equipment, serial=device.serial_number or ""
         )
+
+        if send_mode == MODE_STAFF and resp.status_code in (401, 403):
+            logger.error(f"Ключ сотрудника Okdesk ({instance.provider_name}) отклонён: HTTP {resp.status_code}")
+            return JsonResponse(
+                {
+                    "ok": False,
+                    "error": (
+                        f"Служебный ключ Okdesk «{instance.provider_name}» недействителен или без прав "
+                        f"на создание заявок. Обратитесь к администратору."
+                    ),
+                },
+                status=502,
+            )
 
         if resp.status_code == 401:
             return JsonResponse(
@@ -589,7 +582,7 @@ def create_okdesk_issue(request):
             )
 
         if resp.status_code == 422:
-            detail = _okdesk_errors_text(resp) or "заявка не прошла валидацию"
+            detail = okdesk_errors_text(resp) or "заявка не прошла валидацию"
             logger.error(f"Okdesk отклонил заявку ({instance.provider_name}): {detail}")
             return JsonResponse(
                 {"ok": False, "error": f"Okdesk отклонил заявку: {detail}"},
@@ -621,7 +614,9 @@ def create_okdesk_issue(request):
                 },
             )
 
-        logger.info(f"Okdesk issue #{issue_id} created by {request.user.username} for device {device_id}")
+        logger.info(
+            f"Okdesk issue #{issue_id} created by {request.user.username} for device {device_id} (mode={send_mode})"
+        )
 
         return JsonResponse({"ok": True, "issue_id": issue_id})
 

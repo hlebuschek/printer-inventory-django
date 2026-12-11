@@ -6,12 +6,13 @@ from django.contrib.auth import get_user_model
 from django.contrib.auth.models import Permission
 from django.core.management import call_command
 from django.test import Client, SimpleTestCase, TestCase, override_settings
+from django.utils import timezone
 
 from access.models import UserOkdeskToken
 from contracts.models import City, ContractDevice, ContractStatus, DeviceModel, Manufacturer, ServiceProvider
 from integrations.glpi.client import GLPIClient
 from integrations.glpi.services import check_device_in_glpi, check_multiple_devices_in_glpi
-from integrations.models import GLPISync, OkdeskInstance, OkdeskIssue
+from integrations.models import GLPISync, OkdeskContactLink, OkdeskEquipment, OkdeskInstance, OkdeskIssue
 from integrations.okdesk_enrichment import (
     _is_valid_serial,
     build_contract_device_map,
@@ -184,8 +185,8 @@ class OkdeskDbTests(TestCase):
             OkdeskIssue.objects.create(instance=self.instance, issue_id=778, title="Дубль")
 
 
-class CreateIssueProviderGateTests(TestCase):
-    """Заявка в Okdesk заводится только по устройствам подрядчика, работающего через Okdesk."""
+class _CreateIssueTestBase(TestCase):
+    """Общая подготовка для тестов POST /integrations/okdesk/create-issue/."""
 
     def setUp(self):
         self.org = Organization.objects.create(name="Org O")
@@ -230,6 +231,10 @@ class CreateIssueProviderGateTests(TestCase):
             content_type="application/json",
         )
 
+
+class CreateIssueProviderGateTests(_CreateIssueTestBase):
+    """Заявка в Okdesk заводится только по устройствам подрядчика, работающего через Okdesk."""
+
     def test_provider_without_okdesk_is_rejected(self):
         response = self._post(self._device(self.tonex))
 
@@ -248,6 +253,204 @@ class CreateIssueProviderGateTests(TestCase):
         response = self._post(self._device(self.amb))
 
         self.assertNotIn("не через Okdesk", response.json()["error"])
+
+
+FOREIGN_COMPANY_422 = {
+    "errors": {
+        "maintenance_entity_exists_in_company_scope": ["объект обслуживания не связан с компанией владельца ключа"],
+        "equipments_exists_in_company_scope": ["оборудование не связано с компанией владельца ключа"],
+    }
+}
+
+
+@patch("integrations.services_okdesk_issue.requests.get")
+@patch("integrations.services_okdesk_issue.requests.post")
+class CreateIssueSendModeTests(_CreateIssueTestBase):
+    """Ключ сотрудника задан -> заявка им с привязкой; иначе/при отказе -> личный токен."""
+
+    def setUp(self):
+        super().setUp()
+        self.device = self._device(self.amb)
+        OkdeskEquipment.objects.create(
+            instance=self.amb_instance,
+            equipment_id=501,
+            serial_number="SN-1",
+            raw_data={"maintenance_entity": {"id": 77}, "company": {"id": 15, "name": "Чужая"}},
+            synced_at=timezone.now(),
+        )
+        self.token = UserOkdeskToken.objects.select_related("user").get()
+        self.user = self.token.user
+        self.user.email = "u@example.com"
+        self.user.save()
+
+    def _with_staff_token(self):
+        self.amb_instance.set_staff_token("staff-token")
+        self.amb_instance.save()
+
+    def _calls(self, mock_post):
+        return [(c.kwargs["params"]["api_token"], c.kwargs["json"]["issue"]) for c in mock_post.call_args_list]
+
+    # --- ключ сотрудника задан ---
+
+    def test_staff_token_used_first_with_full_link_and_contact(self, mock_post, mock_get):
+        self._with_staff_token()
+        mock_post.return_value = _resp(200, {"id": 9001})
+        mock_get.return_value = _resp(200, {"id": 4, "name": "U"})
+
+        response = self._post(self.device)
+
+        self.assertEqual(response.json(), {"ok": True, "issue_id": 9001})
+        [(token, issue)] = self._calls(mock_post)
+        self.assertEqual(token, "staff-token")
+        self.assertEqual(issue["company_id"], 15)
+        self.assertEqual(issue["maintenance_entity_id"], 77)
+        self.assertEqual(issue["equipment_ids"], [501])
+        self.assertEqual(issue["contact_id"], 4)
+        self.assertEqual(mock_get.call_args.kwargs["params"]["email"], "u@example.com")
+        self.assertEqual(OkdeskContactLink.objects.get(instance=self.amb_instance, user=self.user).contact_id, 4)
+        self.assertTrue(OkdeskIssue.objects.filter(issue_id=9001, contract_device=self.device).exists())
+
+    def test_staff_token_works_without_personal_token(self, mock_post, mock_get):
+        self._with_staff_token()
+        self.token.delete()
+        mock_post.return_value = _resp(200, {"id": 9002})
+        mock_get.return_value = _resp(200, {"id": 4})
+
+        response = self._post(self.device)
+
+        self.assertEqual(response.json(), {"ok": True, "issue_id": 9002})
+
+    def test_cached_contact_is_not_searched_again(self, mock_post, mock_get):
+        self._with_staff_token()
+        OkdeskContactLink.objects.create(instance=self.amb_instance, user=self.user, contact_id=7)
+        mock_post.return_value = _resp(200, {"id": 9003})
+
+        self._post(self.device)
+
+        mock_get.assert_not_called()
+        self.assertEqual(self._calls(mock_post)[0][1]["contact_id"], 7)
+
+    def test_contact_found_by_unique_full_name(self, mock_post, mock_get):
+        self._with_staff_token()
+        self.user.email, self.user.last_name, self.user.first_name = "", "Иванов", "Пётр"
+        self.user.save()
+        mock_post.return_value = _resp(200, {"id": 9004})
+        mock_get.return_value = _resp(
+            200, [{"id": 11, "name": "Иванов Пётр Сергеевич"}, {"id": 12, "name": "Иванова Анна"}]
+        )
+
+        self._post(self.device)
+
+        self.assertEqual(self._calls(mock_post)[0][1]["contact_id"], 11)
+
+    def test_contact_not_found_sent_by_staff_without_contact(self, mock_post, mock_get):
+        self._with_staff_token()
+        self.user.email, self.user.last_name, self.user.first_name = "", "Иванов", "Пётр"
+        self.user.save()
+        mock_post.return_value = _resp(200, {"id": 9005})
+        mock_get.return_value = _resp(200, [{"id": 11, "name": "Иванов Пётр"}, {"id": 13, "name": "Иванов Пётр"}])
+
+        response = self._post(self.device)
+
+        self.assertEqual(response.json()["issue_id"], 9005)
+        [(token, issue)] = self._calls(mock_post)
+        self.assertEqual(token, "staff-token")
+        self.assertNotIn("contact_id", issue)
+        self.assertEqual(issue["company_id"], 15)
+        self.assertFalse(OkdeskContactLink.objects.exists())
+
+    def test_staff_rejected_falls_back_to_personal_token(self, mock_post, mock_get):
+        self._with_staff_token()
+        mock_get.return_value = _resp(200, {"id": 4})
+        mock_post.side_effect = [
+            _resp(403, {"errors": "нет прав"}),
+            _resp(422, FOREIGN_COMPANY_422),
+            _resp(200, {"id": 9006}),
+        ]
+
+        response = self._post(self.device)
+
+        self.assertEqual(response.json(), {"ok": True, "issue_id": 9006})
+        calls = self._calls(mock_post)
+        self.assertEqual([t for t, _ in calls], ["staff-token", "test-token", "test-token"])
+        self.assertNotIn("equipment_ids", calls[2][1])
+
+    def test_staff_timeout_falls_back_to_personal_token(self, mock_post, mock_get):
+        import requests
+
+        self._with_staff_token()
+        mock_get.return_value = _resp(200, {"id": 4})
+        mock_post.side_effect = [requests.Timeout("t"), _resp(200, {"id": 9007})]
+
+        response = self._post(self.device)
+
+        self.assertEqual(response.json(), {"ok": True, "issue_id": 9007})
+        self.assertEqual(self._calls(mock_post)[1][0], "test-token")
+
+    def test_staff_rejected_without_personal_token_shows_admin_error(self, mock_post, mock_get):
+        self._with_staff_token()
+        self.token.delete()
+        mock_get.return_value = _resp(200, {"id": 4})
+        mock_post.return_value = _resp(403, {"errors": "нет прав"})
+
+        response = self._post(self.device)
+
+        self.assertEqual(response.status_code, 502)
+        self.assertIn("Служебный ключ", response.json()["error"])
+        self.assertEqual(mock_post.call_count, 1)
+
+    # --- ключа сотрудника нет ---
+
+    def test_personal_token_sends_card_without_company(self, mock_post, mock_get):
+        mock_post.return_value = _resp(200, {"id": 9008})
+
+        response = self._post(self.device)
+
+        self.assertEqual(response.json(), {"ok": True, "issue_id": 9008})
+        [(token, issue)] = self._calls(mock_post)
+        self.assertEqual(token, "test-token")
+        self.assertEqual(issue["equipment_ids"], [501])
+        self.assertEqual(issue["maintenance_entity_id"], 77)
+        # Для ключа контакта company_id бесполезен — Okdesk подставляет компанию контакта
+        self.assertNotIn("company_id", issue)
+        mock_get.assert_not_called()
+
+    def test_personal_token_foreign_company_retries_unlinked(self, mock_post, mock_get):
+        mock_post.side_effect = [_resp(422, FOREIGN_COMPANY_422), _resp(200, {"id": 9009})]
+
+        response = self._post(self.device)
+
+        self.assertEqual(response.json(), {"ok": True, "issue_id": 9009})
+        _, (token, issue) = self._calls(mock_post)
+        self.assertEqual(token, "test-token")
+        for key in ("equipment_ids", "maintenance_entity_id", "company_id", "contact_id"):
+            self.assertNotIn(key, issue)
+
+    def test_other_validation_error_is_not_retried(self, mock_post, mock_get):
+        mock_post.return_value = _resp(422, {"errors": {"title": ["не может быть пустым"]}})
+
+        response = self._post(self.device)
+
+        self.assertEqual(response.status_code, 502)
+        self.assertEqual(mock_post.call_count, 1)
+
+    def test_no_tokens_at_all_asks_to_add_token(self, mock_post, mock_get):
+        self.token.delete()
+
+        response = self._post(self.device)
+
+        self.assertEqual(response.status_code, 403)
+        self.assertIn("Токен Okdesk", response.json()["error"])
+        mock_post.assert_not_called()
+
+    def test_issue_form_enabled_by_staff_token_without_personal_token(self, mock_post, mock_get):
+        self.user.user_permissions.add(Permission.objects.get(codename="view_okdesk_issues"))
+        self.token.delete()
+        url = f"/integrations/okdesk/issues/{self.device.id}/"
+
+        self.assertFalse(self.client.get(url).json()["has_okdesk_token"])
+        self._with_staff_token()
+        self.assertTrue(self.client.get(url).json()["has_okdesk_token"])
 
 
 def _resp(status, body):
