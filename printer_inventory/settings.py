@@ -133,8 +133,17 @@ MIDDLEWARE = [
 
 AUTHENTICATION_BACKENDS = [
     "printer_inventory.auth_backends.CustomOIDCAuthenticationBackend",
+    # До ModelBackend: отказ без проверки пароля, если логин/IP заблокированы за перебор (access/login_throttle.py).
+    # Не первым: первый бэкенд берут force_login/login() по умолчанию, а этот пользователей не возвращает.
+    "access.login_throttle.LoginThrottleBackend",
     "django.contrib.auth.backends.ModelBackend",
 ]
+
+# Локальный вход по паролю: после LOGIN_FAILURE_LIMIT неудач для логина (LOGIN_IP_FAILURE_LIMIT — для IP)
+# вход блокируется до конца окна LOGIN_LOCKOUT_SECONDS, отсчитанного от первой неудачи
+LOGIN_FAILURE_LIMIT = int(os.getenv("LOGIN_FAILURE_LIMIT", "5"))
+LOGIN_IP_FAILURE_LIMIT = int(os.getenv("LOGIN_IP_FAILURE_LIMIT", "20"))
+LOGIN_LOCKOUT_SECONDS = int(os.getenv("LOGIN_LOCKOUT_SECONDS", "900"))
 
 # ──────────────────────────────────────────────────────────────────────────────
 # REST FRAMEWORK & API DOCUMENTATION
