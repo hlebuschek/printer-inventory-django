@@ -19,8 +19,11 @@ link-local/reserved/metadata, без «@» и «\»), printer_base_url + join_pr
 
 H6 (зависимости): requirements.txt обновлён, pip-audit — 0 уязвимостей; офлайн-набор pip_packages_2026-12-13.zip.
 
-Осталось: H7, M8, M9 (deploy/Docker — вместе с владельцем прода),
-M1 (локальный вход), M7 (USB-агент), L1, L3, L5, L6, L8-L10, L13, L14.
+M1: перебор пароля ограничен — access/login_throttle.py (5 неудач на логин / 20 на IP за 15 мин, все формы
+локального входа и админка; настройки LOGIN_FAILURE_LIMIT, LOGIN_IP_FAILURE_LIMIT, LOGIN_LOCKOUT_SECONDS).
+Сам локальный вход на проде по-прежнему открыт (мимо Keycloak/MFA).
+
+Осталось: H7, M8, M9 (deploy/Docker — вместе с владельцем прода), M7 (USB-агент), L1, L3, L5, L6, L8-L10, L13, L14.
 Новая настройка: TRUSTED_PROXY_IPS (по умолчанию 127.0.0.1,::1) — в Docker задать адрес контейнера nginx.
 
 ## 1. Высокий приоритет

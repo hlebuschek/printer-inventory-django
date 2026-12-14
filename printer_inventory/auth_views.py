@@ -12,6 +12,8 @@ from django.utils.http import url_has_allowed_host_and_scheme
 from django.views.decorators.csrf import ensure_csrf_cookie
 from django.views.decorators.http import require_http_methods
 
+from access.login_throttle import lockout_seconds
+
 
 def _safe_next_url(request, next_url):
     """Проверяет, что URL безопасен для редиректа (не ведёт на внешний сайт)."""
@@ -82,7 +84,11 @@ def django_login(request):
         password = request.POST.get("password")
         next_url = _safe_next_url(request, request.POST.get("next", "/"))
 
-        if username and password:
+        locked = lockout_seconds(request, username) if username else 0
+        if locked:
+            minutes = max(1, (locked + 59) // 60)
+            messages.error(request, f"Слишком много неудачных попыток входа. Повторите через {minutes} мин.")
+        elif username and password:
             user = authenticate(request, username=username, password=password)
             if user is not None:
                 auth_login(request, user)
