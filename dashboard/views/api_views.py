@@ -25,6 +25,7 @@ from dashboard.api_docs_decorators import (
     api_problem_printers_schema,
     api_recent_activity_schema,
 )
+from printer_inventory.excel_safety import neutralize_formulas
 
 logger = logging.getLogger(__name__)
 
@@ -235,6 +236,7 @@ def api_glpi_cross_check_refresh_status(request, task_id):
 
 def _make_xlsx_response(wb: "openpyxl.Workbook", filename: str) -> HttpResponse:
     buf = io.BytesIO()
+    neutralize_formulas(wb)
     wb.save(buf)
     buf.seek(0)
     response = HttpResponse(

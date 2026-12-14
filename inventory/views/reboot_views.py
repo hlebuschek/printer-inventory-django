@@ -65,6 +65,14 @@ TAB_FILTERS = {
 CRED_LABELS = {"printer": "своя", "scenario": "по умолчанию", "": "нет"}
 
 
+_JS_ESCAPES = {ord("<"): "\\u003C", ord(">"): "\\u003E", ord("&"): "\\u0026"}
+
+
+def _js_json(value):
+    """JSON для вставки внутрь <script> через |safe: строки из БД не закроют тег (</script>)."""
+    return json.dumps(value, ensure_ascii=False).translate(_JS_ESCAPES)
+
+
 def _rows(tab):
     rows = list(
         HungPrinter.objects.filter(TAB_FILTERS[tab])
@@ -350,11 +358,9 @@ def scenario_edit(request, pk=None):
             "form": form,
             "scenario": instance,
             "action_types": ACTION_TYPES,
-            "action_types_json": json.dumps(ACTION_TYPES, ensure_ascii=False),
+            "action_types_json": _js_json(ACTION_TYPES),
             # производитель — для поиска модели (в подписи он не повторяется, если уже есть в названии)
-            "model_makers_json": json.dumps(
-                dict(DeviceModel.objects.values_list("id", "manufacturer__name")), ensure_ascii=False
-            ),
+            "model_makers_json": _js_json(dict(DeviceModel.objects.values_list("id", "manufacturer__name"))),
             "chains": [
                 ("identify", "Заход 1 — опознание", "Вход и сверка серийника (и MAC). Ничего не нажимает."),
                 (

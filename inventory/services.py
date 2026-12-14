@@ -97,12 +97,12 @@ def _get_glpi_discovery_path() -> str:
 
 def _validate_ip(ip: str) -> bool:
     """Проверяет формат IPv4-адреса."""
-    return bool(re.match(r"^\d{1,3}\.\d{1,3}\.\d{1,3}\.\d{1,3}$", ip))
+    return bool(re.fullmatch(r"\d{1,3}\.\d{1,3}\.\d{1,3}\.\d{1,3}", ip))
 
 
 def _validate_community(community: str) -> bool:
     """Проверяет SNMP community string на допустимые символы."""
-    return bool(re.match(r"^[a-zA-Z0-9_\-]+$", community))
+    return bool(re.fullmatch(r"[a-zA-Z0-9_\-]+", community))
 
 
 def _build_glpi_command(executable: str, ip: str, community: str = "public", extra_args: str = "") -> str:

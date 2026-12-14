@@ -168,6 +168,7 @@
             id="webFrame"
             ref="iframeRef"
             :src="proxyUrl"
+            sandbox="allow-scripts allow-forms allow-popups"
             frameborder="0"
             @load="onIframeLoad"
           ></iframe>
@@ -852,6 +853,12 @@ const currentHtml = ref('')
 const currentUrl = ref('')
 const finalUrl = ref('')
 const proxyUrl = ref('')
+
+function escapeHtml(text) {
+  const div = document.createElement('div')
+  div.textContent = text == null ? '' : String(text)
+  return div.innerHTML
+}
 const isLoadingPage = ref(false)
 const isLoadingIframe = ref(false)
 const iframeRef = ref(null)
@@ -1219,12 +1226,13 @@ async function executeActions() {
       showMessage('Действия выполнены успешно!', 'success')
     } else {
       actionLog.value = result.action_log || []
-      actionLog.value.push(`<strong style="color: red;">✗ Ошибка: ${result.error}</strong>`)
+      // Лог выводится через v-html: текст ошибки (Selenium, alert со страницы аппарата) — экранируем
+      actionLog.value.push(`<strong style="color: red;">✗ Ошибка: ${escapeHtml(result.error)}</strong>`)
       showMessage('Ошибка выполнения действий', 'error')
     }
   } catch (error) {
     console.error('Error executing actions:', error)
-    actionLog.value = [`✗ Ошибка: ${error.message}`]
+    actionLog.value = [`✗ Ошибка: ${escapeHtml(error.message)}`]
     showMessage('Ошибка: ' + error.message, 'error')
   }
 }

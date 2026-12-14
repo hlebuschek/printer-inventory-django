@@ -4,6 +4,8 @@ from django.contrib.auth import get_user_model
 from django.db import transaction
 from django.utils import timezone
 
+from printer_inventory.middleware import _get_client_ip
+
 from ..models import BulkChangeLog, CounterChangeLog, MonthlyReport
 
 User = get_user_model()
@@ -33,12 +35,8 @@ class AuditService:
         user_agent = ""
 
         if request:
-            # Получаем IP из заголовков (учитывая proxy)
-            x_forwarded_for = request.META.get("HTTP_X_FORWARDED_FOR")
-            if x_forwarded_for:
-                ip_address = x_forwarded_for.split(",")[0].strip()
-            else:
-                ip_address = request.META.get("REMOTE_ADDR")
+            # X-Forwarded-For учитывается только от доверенного прокси (settings.TRUSTED_PROXY_IPS)
+            ip_address = _get_client_ip(request) or None
 
             user_agent = request.META.get("HTTP_USER_AGENT", "")[:500]  # ограничиваем длину
 
@@ -110,11 +108,7 @@ class AuditService:
         """
         ip_address = None
         if request:
-            x_forwarded_for = request.META.get("HTTP_X_FORWARDED_FOR")
-            if x_forwarded_for:
-                ip_address = x_forwarded_for.split(",")[0].strip()
-            else:
-                ip_address = request.META.get("REMOTE_ADDR")
+            ip_address = _get_client_ip(request) or None
 
         return BulkChangeLog.objects.create(
             user=user,

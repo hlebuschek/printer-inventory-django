@@ -18,6 +18,7 @@ from access.services.change_log_service import ChangeLogService
 
 from .models import AcceptanceDocument, ContractDevice, ContractStatus, ServiceProvider
 from .utils import SupportEmailNotConfigured, generate_email_for_device
+from printer_inventory.excel_safety import neutralize_formulas
 
 # Поля, доступные с правом manage_device_acceptance (без полного change_contractdevice)
 ACCEPTANCE_EDIT_FIELDS = ("status_id", "service_start_month", "initial_counter")
@@ -537,6 +538,7 @@ def contractdevice_export_excel(request):
 
     # 6) ответ
     buffer = BytesIO()
+    neutralize_formulas(wb)
     wb.save(buffer)
     buffer.seek(0)
     filename = f"contract_devices_{now().strftime('%Y-%m-%d_%H-%M')}.xlsx"

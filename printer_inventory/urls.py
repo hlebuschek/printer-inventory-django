@@ -34,7 +34,7 @@ except ImportError:
 urlpatterns = [
     path("admin/", admin.site.urls),
     # API Documentation (requires login + special permission for UI)
-    # Schema endpoint is public (Swagger UI needs it before auth)
+    # Schema endpoint — с теми же правами (Swagger UI грузит её той же сессией)
     # Добавляется только если установлен drf-spectacular
     *(
         []

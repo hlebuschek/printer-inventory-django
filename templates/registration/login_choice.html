@@ -133,8 +133,8 @@
       <div class="toast align-items-center text-white ${bgClass} border-0" role="alert" aria-live="assertive" aria-atomic="true">
         <div class="d-flex">
           <div class="toast-body">
-            <strong>${title}</strong><br>
-            ${message}
+            <strong class="toast-title"></strong><br>
+            <span class="toast-message"></span>
           </div>
           <button type="button" class="btn-close btn-close-white me-2 m-auto" data-bs-dismiss="toast" aria-label="Close"></button>
         </div>
@@ -146,6 +146,9 @@
 
     // Получаем только что созданный toast
     const toastElement = container.lastElementChild;
+    // Заголовок и текст — как текст, не HTML (в сообщении бывает логин из Keycloak)
+    toastElement.querySelector('.toast-title').textContent = title;
+    toastElement.querySelector('.toast-message').textContent = message;
 
     // Показываем toast
     const toast = new bootstrap.Toast(toastElement, {

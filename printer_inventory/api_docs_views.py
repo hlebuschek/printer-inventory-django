@@ -51,10 +51,11 @@ class PrivateRedocView(APIAccessMixin, SpectacularRedocView):
     pass
 
 
-class PublicSchemaView(SpectacularAPIView):
+@method_decorator(login_required, name="dispatch")
+class PublicSchemaView(APIAccessMixin, SpectacularAPIView):
     """
-    OpenAPI schema БЕЗ авторизации.
-    Swagger UI и ReDoc должны получить схему до авторизации.
+    OpenAPI schema — с теми же правами, что Swagger UI и ReDoc (карта API не отдаётся анонимно).
+    Swagger UI грузит схему из браузера той же сессией, поэтому вход ему не мешает.
     """
 
     pass

@@ -31,6 +31,9 @@ if not DEBUG and SECRET_KEY == "REPLACE_ME_WITH_SECURE_KEY":
 USE_HTTPS = os.getenv("USE_HTTPS", "False").strip().lower() == "true"
 
 ALLOWED_HOSTS = [h.strip() for h in os.getenv("ALLOWED_HOSTS", "localhost,127.0.0.1").split(",") if h.strip()]
+# Прокси, которым верим в X-Forwarded-For (IP клиента в журналах аудита). По умолчанию — nginx на этом же хосте;
+# в Docker nginx — отдельный контейнер: задайте его адрес.
+TRUSTED_PROXY_IPS = [h.strip() for h in os.getenv("TRUSTED_PROXY_IPS", "127.0.0.1,::1").split(",") if h.strip()]
 
 # CSRF настройки (из переменных окружения)
 CSRF_TRUSTED_ORIGINS = [

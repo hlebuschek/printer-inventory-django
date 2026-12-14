@@ -1,5 +1,11 @@
 # monthly_report/consumers.py
+from channels.db import database_sync_to_async
 from channels.generic.websocket import AsyncJsonWebsocketConsumer
+
+
+@database_sync_to_async
+def _allowed(user, perm):
+    return bool(user and user.is_authenticated and user.is_active and user.has_perm(perm))
 
 
 class MonthlyReportConsumer(AsyncJsonWebsocketConsumer):
@@ -17,8 +23,8 @@ class MonthlyReportConsumer(AsyncJsonWebsocketConsumer):
         Подключение клиента к WebSocket
         Клиент присоединяется к группе по месяцу (year-month)
         """
-        user = self.scope.get("user")
-        if not user or user.is_anonymous:
+        self.room_group_name = None
+        if not await _allowed(self.scope.get("user"), "monthly_report.access_monthly_report"):
             await self.close()
             return
 
@@ -38,8 +44,9 @@ class MonthlyReportConsumer(AsyncJsonWebsocketConsumer):
         """
         Отключение клиента от WebSocket
         """
-        # Покидаем группу
-        await self.channel_layer.group_discard(self.room_group_name, self.channel_name)
+        # Покидаем группу (если подключение было отклонено — группы нет)
+        if getattr(self, "room_group_name", None):
+            await self.channel_layer.group_discard(self.room_group_name, self.channel_name)
 
     async def counter_update(self, event):
         """

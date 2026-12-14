@@ -1,8 +1,11 @@
 # inventory/views/web_parser_views.py
 
+import ipaddress
 import json
 import logging
 import re
+from html import escape as html_escape
+from urllib.parse import urljoin, urlparse
 
 from lxml import html
 
@@ -15,9 +18,42 @@ from django.views.decorators.http import require_http_methods, require_POST
 from access.services.change_log_service import ChangeLogService
 
 from ..models import Printer, WebParsingRule
+from ..web_parser import join_printer_url
 from ..web_parser import validate_printer_url as _validate_printer_url
 
 logger = logging.getLogger(__name__)
+
+
+_RULE_FIELDS = {name for name, _ in WebParsingRule.FIELD_CHOICES}
+
+
+def _printer_url_error(url):
+    """
+    Ошибка для URL из браузера пользователя (fetch_page, execute_action, proxy_page) или "".
+    Кроме общего блоклиста хост обязан быть IP принтера из базы: сервер ходит только на аппараты.
+    """
+    ok, error = _validate_printer_url(url)
+    if not ok:
+        return error
+    host = urlparse(url).hostname or ""
+    try:
+        ip = str(ipaddress.ip_address(host))
+    except ValueError:
+        return f"Укажите IP-адрес принтера, а не имя хоста ({host})"
+    if not Printer.objects.filter(ip_address=ip).exists():
+        return f"Адреса {ip} нет среди принтеров"
+    return ""
+
+
+def _actions_error(actions):
+    """Шаги правила: «open» — только путь на этом же аппарате."""
+    for i, action in enumerate(actions or [], 1):
+        if isinstance(action, dict) and action.get("type") == "open":
+            try:
+                join_printer_url("http://0.0.0.0", action.get("path"))
+            except ValueError as e:
+                return f"Шаг {i}: {e}"
+    return ""
 
 
 def _rule_data(rule):
@@ -74,8 +110,15 @@ def save_web_parsing_rule(request):
     if protocol not in ("http", "https"):
         return JsonResponse({"success": False, "error": "Недопустимый протокол. Разрешены http и https"}, status=400)
     url_path = data.get("url_path") or "/"
-    if not url_path.startswith("/"):
-        return JsonResponse({"success": False, "error": "Путь URL должен начинаться с «/»"}, status=400)
+    try:
+        join_printer_url("http://0.0.0.0", url_path)
+    except ValueError:
+        return JsonResponse(
+            {"success": False, "error": "Путь URL должен начинаться с «/» и не содержать «@», «\\» и пробелов"},
+            status=400,
+        )
+    if data.get("field_name") not in _RULE_FIELDS:
+        return JsonResponse({"success": False, "error": "Неизвестное поле правила"}, status=400)
     rule.protocol = protocol
     rule.url_path = url_path
     rule.field_name = data["field_name"]
@@ -89,6 +132,16 @@ def save_web_parsing_rule(request):
     rule.calculation_formula = data.get("calculation_formula", "")
     # actions может быть массивом, преобразуем в JSON строку
     actions = data.get("actions", data.get("actions_chain", ""))
+    if isinstance(actions, str) and actions:
+        try:
+            actions_list = json.loads(actions)
+        except ValueError:
+            return JsonResponse({"success": False, "error": "Цепочка действий не разбирается как JSON"}, status=400)
+    else:
+        actions_list = actions if isinstance(actions, list) else []
+    actions_error = _actions_error(actions_list if isinstance(actions_list, list) else [])
+    if actions_error:
+        return JsonResponse({"success": False, "error": actions_error}, status=400)
     if isinstance(actions, list):
         rule.actions_chain = json.dumps(actions)
     elif isinstance(actions, str):
@@ -228,9 +281,9 @@ def fetch_page(request):
     username = data.get("username", "")
     password = data.get("password", "")
 
-    # Валидация URL (защита от SSRF)
-    is_valid, error_msg = _validate_printer_url(url)
-    if not is_valid:
+    # Валидация URL (защита от SSRF): только аппараты из базы
+    error_msg = _printer_url_error(url)
+    if error_msg:
         return JsonResponse({"success": False, "error": error_msg}, status=400)
 
     driver = None
@@ -293,6 +346,20 @@ def fetch_page(request):
             quit_driver(driver)
 
 
+# Страница принтера — чужой HTML. sandbox без allow-same-origin даёт ей уникальный origin: её скрипты
+# работают (меню аппаратов на JS), но не видят cookie, CSRF-токен и API приложения.
+_PROXY_CSP = "sandbox allow-scripts allow-forms allow-popups; default-src * 'unsafe-inline' 'unsafe-eval' data: blob:"
+_PROXY_MAX_REDIRECTS = 5
+_PROXY_CACHE_SECONDS = 300
+
+
+def _proxy_response(content, content_type):
+    response = HttpResponse(content, content_type=content_type)
+    response["Content-Security-Policy"] = _PROXY_CSP
+    response["X-Frame-Options"] = "SAMEORIGIN"  # в iframe — только на наших страницах
+    return response
+
+
 @login_required
 @permission_required("inventory.access_inventory_app", raise_exception=True)
 @permission_required("inventory.view_web_parsing", raise_exception=True)
@@ -322,42 +389,33 @@ def proxy_page(request):
             return super().init_poolmanager(*args, **kwargs)
 
     url = request.GET.get("url")
+    if not url:
+        return HttpResponse("URL not provided", status=400, content_type="text/plain; charset=utf-8")
+
+    # Защита от SSRF: только принтеры из базы, адрес проверяется и после каждого редиректа
+    error_msg = _printer_url_error(url)
+    if error_msg:
+        return HttpResponse(f"Invalid URL: {error_msg}", status=400, content_type="text/plain; charset=utf-8")
+    host = urlparse(url).netloc
+
     # Credentials читаем из сессии (сохраняются при fetch_page), не из GET-параметров
     username = ""
     password = ""
     proxy_auth = request.session.get("_proxy_auth")
     if proxy_auth and isinstance(proxy_auth, dict):
-        from urllib.parse import urlparse
-
         # Проверяем что credentials относятся к тому же хосту
         stored_host = urlparse(proxy_auth.get("url", "")).netloc
-        request_host = urlparse(url or "").netloc
-        if stored_host and stored_host == request_host:
+        if stored_host and stored_host == host:
             username = proxy_auth.get("username", "")
             password = proxy_auth.get("password", "")
 
-    if not url:
-        return HttpResponse("URL not provided", status=400)
-
-    # Валидация URL (защита от SSRF)
-    is_valid, error_msg = _validate_printer_url(url)
-    if not is_valid:
-        return HttpResponse(f"Invalid URL: {error_msg}", status=400)
-
     logger.info(f"proxy_page called with URL: {url}")
 
-    # Кеширование (5 минут)
-    cache_key = hashlib.md5(f"{url}_{username}".encode()).hexdigest()
-    cached_content = cache.get(f"proxy_page_{cache_key}")
-    if cached_content:
-        response = HttpResponse(cached_content, content_type="text/html; charset=utf-8")
-        # КРИТИЧНО: Разрешаем отображение в iframe
-        response["X-Frame-Options"] = "ALLOWALL"
-        # Устанавливаем максимально разрешающий CSP для iframe
-        response["Content-Security-Policy"] = (
-            "default-src * 'unsafe-inline' 'unsafe-eval' data: blob:; connect-src *; frame-src *;"
-        )
-        return response
+    # Кеширование (5 минут); в кеше (JSON-сериализатор) — только текст HTML
+    cache_key = "proxy_page_" + hashlib.md5(f"{url}_{username}".encode()).hexdigest()
+    cached = cache.get(cache_key)
+    if isinstance(cached, dict) and isinstance(cached.get("html"), str):
+        return _proxy_response(cached["html"].encode("utf-8"), cached.get("content_type") or "text/html")
 
     try:
         # Создаём сессию с SSL адаптером
@@ -370,23 +428,36 @@ def proxy_page(request):
         if username:
             auth = HTTPBasicAuth(username, password)
 
-        # Загружаем страницу
-        resp = session.get(
-            url,
-            timeout=10,
-            verify=False,
-            auth=auth,
-            headers={
-                "User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36",
-                "Accept": "text/html,application/xhtml+xml,application/xml;q=0.9,image/webp,*/*;q=0.8",
-                "Accept-Language": "ru-RU,ru;q=0.9,en-US;q=0.8,en;q=0.7",
-                "Accept-Encoding": "gzip, deflate",
-                "Connection": "keep-alive",
-                "Upgrade-Insecure-Requests": "1",
-                "Referer": url.rsplit("/", 1)[0] + "/" if "/" in url.split("://")[-1] else url + "/",
-            },
-            allow_redirects=True,
-        )
+        # Загружаем страницу; редиректы — вручную и только в пределах того же аппарата
+        current = url
+        for _ in range(_PROXY_MAX_REDIRECTS + 1):
+            resp = session.get(
+                current,
+                timeout=10,
+                verify=False,
+                auth=auth,
+                headers={
+                    "User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36",
+                    "Accept": "text/html,application/xhtml+xml,application/xml;q=0.9,image/webp,*/*;q=0.8",
+                    "Accept-Language": "ru-RU,ru;q=0.9,en-US;q=0.8,en;q=0.7",
+                    "Accept-Encoding": "gzip, deflate",
+                    "Connection": "keep-alive",
+                    "Upgrade-Insecure-Requests": "1",
+                    "Referer": current.rsplit("/", 1)[0] + "/" if "/" in current.split("://")[-1] else current + "/",
+                },
+                allow_redirects=False,
+            )
+            if not resp.is_redirect:
+                break
+            current = urljoin(current, resp.headers.get("Location", ""))
+            if urlparse(current).hostname != urlparse(url).hostname or _printer_url_error(current):
+                return HttpResponse(
+                    "Принтер перенаправляет на другой адрес — прокси туда не ходит",
+                    status=400,
+                    content_type="text/plain; charset=utf-8",
+                )
+        else:
+            return HttpResponse("Слишком много перенаправлений", status=502, content_type="text/plain; charset=utf-8")
 
         # Получаем контент
         content = resp.content
@@ -394,54 +465,41 @@ def proxy_page(request):
 
         # Модифицируем HTML для работы в iframe
         if "text/html" in content_type:
-            try:
-                content = content.decode("utf-8", errors="ignore")
+            content = content.decode("utf-8", errors="ignore")
 
-                # Удаляем meta теги X-Frame-Options из HTML принтера (если есть)
-                import re
+            # Удаляем meta теги X-Frame-Options из HTML принтера (если есть)
+            content = re.sub(
+                r'<meta\s+http-equiv=["\']?X-Frame-Options["\']?\s+content=["\']?[^"\']*["\']?\s*/?>',
+                "",
+                content,
+                flags=re.IGNORECASE,
+            )
 
-                content = re.sub(
-                    r'<meta\s+http-equiv=["\']?X-Frame-Options["\']?\s+content=["\']?[^"\']*["\']?\s*/?>',
-                    "",
-                    content,
-                    flags=re.IGNORECASE,
-                )
+            # Добавляем base tag для корректной загрузки ресурсов (адрес экранирован — он из запроса)
+            base_url = current.rsplit("/", 1)[0] if "/" in current.split("://")[-1] else current
+            base_tag = f'<base href="{html_escape(base_url)}/">'
 
-                # Добавляем base tag для корректной загрузки ресурсов
-                base_url = url.rsplit("/", 1)[0] if "/" in url.split("://")[-1] else url
-                base_tag = f'<base href="{base_url}/">'
+            # Скрипт для подавления ошибок в консоли
+            script_inject = "<script>window.console.error = function() {};</script>"
 
-                # Скрипт для подавления ошибок в консоли
-                script_inject = "<script>window.console.error = function() {};</script>"
+            if "<head>" in content:
+                content = content.replace("<head>", f"<head>{base_tag}{script_inject}", 1)
+            elif "<HEAD>" in content:
+                content = content.replace("<HEAD>", f"<HEAD>{base_tag}{script_inject}", 1)
+            else:
+                content = base_tag + script_inject + content
 
-                if "<head>" in content:
-                    content = content.replace("<head>", f"<head>{base_tag}{script_inject}", 1)
-                elif "<HEAD>" in content:
-                    content = content.replace("<HEAD>", f"<HEAD>{base_tag}{script_inject}", 1)
-                else:
-                    content = base_tag + script_inject + content
+            cache.set(cache_key, {"html": content, "content_type": content_type}, _PROXY_CACHE_SECONDS)
+            content = content.encode("utf-8")
 
-                content = content.encode("utf-8")
-            except Exception:
-                pass
+        return _proxy_response(content, content_type)
 
-        # Кешируем на 5 минут
-        cache.set(f"proxy_page_{cache_key}", content, 300)
-
-        response = HttpResponse(content, content_type=content_type)
-        # КРИТИЧНО: Разрешаем отображение в iframe
-        response["X-Frame-Options"] = "ALLOWALL"
-        # Устанавливаем максимально разрешающий CSP для iframe
-        response["Content-Security-Policy"] = (
-            "default-src * 'unsafe-inline' 'unsafe-eval' data: blob:; connect-src *; frame-src *;"
+    except Exception:
+        # Текст исключения содержит URL из запроса — наружу только общий ответ, детали в лог
+        logger.exception("Error in proxy_page")
+        return HttpResponse(
+            "Не удалось загрузить страницу принтера", status=502, content_type="text/plain; charset=utf-8"
         )
-        return response
-
-    except Exception as e:
-        import traceback
-
-        logger.error(f"Error in proxy_page: {traceback.format_exc()}")
-        return HttpResponse(f"Error loading page: {str(e)}", status=500)
 
 
 @login_required
@@ -465,9 +523,9 @@ def execute_action(request):
     username = data.get("username", "")
     password = data.get("password", "")
 
-    # Валидация URL (защита от SSRF)
-    is_valid, error_msg = _validate_printer_url(url)
-    if not is_valid:
+    # Валидация URL (защита от SSRF): только аппараты из базы
+    error_msg = _printer_url_error(url)
+    if error_msg:
         return JsonResponse({"success": False, "error": error_msg}, status=400)
 
     driver = None
@@ -510,8 +568,6 @@ def execute_action(request):
 
         action_log = []
         parsed_results = {}
-
-        from html import escape as html_escape
 
         from ..web_parser import get_selector_type
 
@@ -587,7 +643,7 @@ def execute_action(request):
 
             except Exception as e:
                 safe_error = html_escape(str(e))
-                action_log.append(f"✗ Error on {action_type}: {safe_error}")
+                action_log.append(f"✗ Error on {html_escape(str(action_type))}: {safe_error}")
                 return JsonResponse({"success": False, "error": str(e), "action_log": action_log}, status=400)
 
         page_source = driver.page_source
