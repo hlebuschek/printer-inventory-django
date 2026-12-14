@@ -13,6 +13,7 @@ from openpyxl.styles import Alignment, Font, PatternFill
 from openpyxl.utils import get_column_letter
 
 from .models import OkdeskComment, OkdeskInstance, OkdeskIssue
+from printer_inventory.excel_safety import neutralize_formulas
 
 CLOSED_STATUS = "Закрыта"
 
@@ -678,5 +679,6 @@ def export_closed_filtered_excel(
 
 def _wb_bytes(wb):
     bio = BytesIO()
+    neutralize_formulas(wb)
     wb.save(bio)
     return bio.getvalue()

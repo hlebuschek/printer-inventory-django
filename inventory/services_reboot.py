@@ -266,6 +266,16 @@ def resolve_credentials(printer: Printer, scenario: Optional[RebootScenario]) ->
     return "", "", ""
 
 
+def _path_ok(path) -> bool:
+    from .web_parser import join_printer_url
+
+    try:
+        join_printer_url("http://0.0.0.0", path)
+    except ValueError:
+        return False
+    return True
+
+
 def _step_errors(actions, label: str) -> List[str]:
     errors = []
     for i, a in enumerate(actions, 1):
@@ -275,8 +285,8 @@ def _step_errors(actions, label: str) -> List[str]:
             continue
         if kind in ("click", "send_keys") and not a.get("selector"):
             errors.append(f"{label}, шаг {i}: не указан селектор")
-        if kind == "open" and not str(a.get("path", "")).startswith("/"):
-            errors.append(f"{label}, шаг {i}: путь страницы должен начинаться с /")
+        if kind == "open" and not _path_ok(a.get("path")):
+            errors.append(f"{label}, шаг {i}: путь страницы должен начинаться с / и не содержать «@», пробелов")
         if kind in ("check_serial", "check_mac") and not a.get("xpath"):
             errors.append(f"{label}, шаг {i}: не указан XPath")
         if kind == "key" and a.get("key") not in KEYS:
@@ -688,7 +698,7 @@ def _do_step(driver, step: Dict, base_url: str, printer: Printer, username: str,
     from selenium.webdriver.support import expected_conditions as EC
     from selenium.webdriver.support.ui import WebDriverWait
 
-    from .web_parser import get_selector_type
+    from .web_parser import get_selector_type, join_printer_url
 
     kind = step.get("type")
     wait = float(step.get("wait") or 1)
@@ -696,7 +706,7 @@ def _do_step(driver, step: Dict, base_url: str, printer: Printer, username: str,
     alt = step.get("alt") or []
 
     if kind == "open":
-        driver.get(base_url + step["path"])
+        driver.get(join_printer_url(base_url, step.get("path")))
         _wait_ready(driver)
         return f"Открыта {step['path']}"
     # Свои click/ввод, а не web_parser.execute_action: тот после клика зовёт execute_script (jQuery),
@@ -875,7 +885,7 @@ def run_scenario(
     mode="preview" — для конструктора: одна цепочка chain ("identify" | "reboot"), без шагов перезагрузки,
     со скриншотом, адресом и кликабельными элементами страницы.
     """
-    from .web_parser import short_error, validate_printer_url
+    from .web_parser import join_printer_url, printer_base_url, short_error, validate_printer_url
 
     res = {
         "steps": [],
@@ -892,8 +902,12 @@ def run_scenario(
     }
     identify = data.get("identify_actions") or []
     actions = data.get("actions") or []
-    base_url = f"{data.get('protocol') or 'http'}://{printer.ip_address}"
-    start_url = base_url + (data.get("start_path") or "/")
+    try:
+        base_url = printer_base_url(printer, data.get("protocol") or "http")
+        start_url = join_printer_url(base_url, data.get("start_path") or "/")
+    except ValueError as e:
+        res["error"] = str(e)
+        return res
     ok, err = validate_printer_url(start_url)
     if not ok:
         res["error"] = err

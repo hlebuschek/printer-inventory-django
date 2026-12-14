@@ -10,6 +10,7 @@ from openpyxl.utils import get_column_letter
 from django.http import HttpResponse
 
 from ..models import MonthlyReport
+from printer_inventory.excel_safety import neutralize_formulas
 
 
 def export_month_to_excel(month_dt: date) -> HttpResponse:
@@ -148,6 +149,7 @@ def export_month_to_excel(month_dt: date) -> HttpResponse:
 
     # Сохраняем в байты
     output = io.BytesIO()
+    neutralize_formulas(wb)
     wb.save(output)
     output.seek(0)
 

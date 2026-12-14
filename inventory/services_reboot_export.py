@@ -6,6 +6,7 @@ from django.utils import timezone
 from openpyxl import Workbook
 from openpyxl.styles import Alignment, Font, PatternFill
 from openpyxl.utils import get_column_letter
+from printer_inventory.excel_safety import neutralize_formulas
 
 
 def _naive(value):
@@ -97,5 +98,6 @@ def to_xlsx(rows, columns, title) -> bytes:
     ws.freeze_panes = "A2"
     ws.auto_filter.ref = ws.dimensions
     buf = BytesIO()
+    neutralize_formulas(wb)
     wb.save(buf)
     return buf.getvalue()

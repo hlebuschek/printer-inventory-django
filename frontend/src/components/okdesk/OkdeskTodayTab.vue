@@ -233,9 +233,8 @@ function formatTime(iso) {
 
 function stripHtml(text) {
   if (!text) return ''
-  const temp = document.createElement('div')
-  temp.innerHTML = text
-  return temp.textContent || temp.innerText || ''
+  // DOMParser — инертный документ: <img onerror> из комментария Okdesk не выполнится
+  return new DOMParser().parseFromString(text, 'text/html').body.textContent || ''
 }
 
 // Реакция на изменение глобальных фильтров — без ремонтажа компонента,

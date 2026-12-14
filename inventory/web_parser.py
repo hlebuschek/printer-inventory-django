@@ -6,6 +6,7 @@ import logging
 import os
 import platform
 import re
+import socket
 import xml.etree.ElementTree as ET
 from typing import Any, Dict, Optional, Tuple
 from urllib.parse import urlparse
@@ -22,12 +23,40 @@ from urllib3.util.ssl_ import create_urllib3_context
 logger = logging.getLogger(__name__)
 
 
+# Облачные metadata-адреса вне link-local (Alibaba, AWS IPv6) — приватные сети принтеров при этом разрешены
+_METADATA_NETS = [ipaddress.ip_network(n) for n in ("100.100.100.200/32", "fd00:ec2::254/128")]
+# Путь страницы на аппарате: один ведущий «/», без «@» (userinfo уводит хост), обратного слэша и пробелов
+_PRINTER_PATH_RE = re.compile(r"/(?!/)[^@\\\s]*")
+
+
+def _blocked_ip_reason(ip) -> str:
+    if isinstance(ip, ipaddress.IPv6Address) and ip.ipv4_mapped:
+        ip = ip.ipv4_mapped
+    if ip.is_loopback or ip.is_unspecified or ip.is_link_local or ip.is_multicast or ip.is_reserved:
+        return f"Запрещённый IP-адрес: {ip}"
+    if any(ip in net for net in _METADATA_NETS):
+        return "Запрещённый IP-адрес: cloud metadata endpoint"
+    return ""
+
+
+def _resolve_host(hostname: str):
+    """IP хоста: канонический IP как есть, остальное (имена, 127.1, 0x7f000001, 2130706433) — через резолвер."""
+    try:
+        return [ipaddress.ip_address(hostname)]
+    except ValueError:
+        pass
+    infos = socket.getaddrinfo(hostname, None, proto=socket.IPPROTO_TCP)
+    return [ipaddress.ip_address(info[4][0].split("%")[0]) for info in infos]
+
+
 def validate_printer_url(url: str) -> Tuple[bool, str]:
     """
     Валидирует URL для веб-парсинга принтеров.
-    Разрешает только http/https и запрещает приватные/зарезервированные IP.
+    Разрешает только http/https; хост резолвится, и все его адреса проверяются: запрещены loopback,
+    0.0.0.0/::, link-local (169.254.169.254), multicast, зарезервированные и metadata-адреса.
+    Приватные сети разрешены — принтеры живут в них.
     """
-    if not url:
+    if not url or not isinstance(url, str):
         return False, "URL не указан"
 
     try:
@@ -37,24 +66,49 @@ def validate_printer_url(url: str) -> Tuple[bool, str]:
 
     if parsed.scheme not in ("http", "https"):
         return False, f"Недопустимый протокол: {parsed.scheme}. Разрешены только http и https"
+    if "@" in parsed.netloc or "\\" in url:
+        return False, "URL не должен содержать «@» и «\\» в адресе хоста"
 
     hostname = parsed.hostname
     if not hostname:
         return False, "URL не содержит hostname"
 
     try:
-        ip = ipaddress.ip_address(hostname)
-        if ip.is_loopback or ip.is_link_local or ip.is_multicast:
-            return False, f"Запрещённый IP-адрес: {hostname}"
-        # Разрешаем приватные IP (принтеры в локальной сети) но блокируем metadata endpoints
-        if ip == ipaddress.ip_address("169.254.169.254"):
-            return False, "Запрещённый IP-адрес: cloud metadata endpoint"
-    except ValueError:
-        # hostname, не IP — блокируем DNS rebinding к localhost
-        if hostname in ("localhost", "metadata.google.internal"):
-            return False, f"Запрещённый hostname: {hostname}"
+        addresses = _resolve_host(hostname)
+    except (OSError, UnicodeError, ValueError):
+        return False, f"Не удалось определить IP-адрес хоста {hostname}"
+    if not addresses:
+        return False, f"Не удалось определить IP-адрес хоста {hostname}"
+    for ip in addresses:
+        reason = _blocked_ip_reason(ip)
+        if reason:
+            return False, reason
 
     return True, ""
+
+
+def printer_base_url(printer, protocol: str) -> str:
+    """http(s)://<IP аппарата>; протокол — только http/https."""
+    if protocol not in ("http", "https"):
+        raise ValueError(f"недопустимый протокол {protocol!r}: разрешены http и https")
+    host = str(printer.ip_address or "")
+    if ":" in host:
+        host = f"[{host}]"
+    return f"{protocol}://{host}"
+
+
+def join_printer_url(base_url: str, path) -> str:
+    """
+    base_url + путь страницы так, чтобы хост не сменился: «@127.1/», «//evil/», «\\evil» отклоняются.
+    Используется везде, где Selenium открывает страницу аппарата по пути из правила, сценария или запроса.
+    """
+    path = path or "/"
+    if not isinstance(path, str) or not _PRINTER_PATH_RE.fullmatch(path):
+        raise ValueError(f"недопустимый путь страницы {str(path)[:80]!r}: нужен /путь без «@», «\\» и пробелов")
+    url = base_url + path
+    if urlparse(url).netloc != urlparse(base_url).netloc:
+        raise ValueError(f"путь {path[:80]!r} меняет адрес аппарата")
+    return url
 
 
 def _validate_rule_url(url: str, printer) -> Tuple[bool, str]:
@@ -680,7 +734,7 @@ def execute_action(driver, action: dict, ctx: Optional[Dict[str, str]] = None):
         time.sleep(wait)
 
     elif action_type == "open":
-        driver.get((ctx.get("base_url") or "") + action.get("path", "/"))
+        driver.get(join_printer_url(ctx.get("base_url") or "", action.get("path", "/")))
         time.sleep(wait)
 
     elif action_type == "switch_frame":

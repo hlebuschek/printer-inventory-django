@@ -16,6 +16,7 @@ from django.utils.timezone import localtime
 
 from ..models import InventoryTask, Printer
 from ..services import get_printer_inventory_status
+from printer_inventory.excel_safety import neutralize_formulas
 
 logger = logging.getLogger(__name__)
 
@@ -225,6 +226,7 @@ def export_excel(request):
     # ──────────────────────────────
     response = HttpResponse(content_type="application/vnd.openxmlformats-officedocument.spreadsheetml.sheet")
     response["Content-Disposition"] = 'attachment; filename="printers.xlsx"'
+    neutralize_formulas(wb)
     wb.save(response)
     return response
 
@@ -335,6 +337,7 @@ def export_amb(request):
     # Возвращаем файл
     response = HttpResponse(content_type="application/vnd.openxmlformats-officedocument.spreadsheetml.sheet")
     response["Content-Disposition"] = 'attachment; filename="amb_report.xlsx"'
+    neutralize_formulas(wb)
     wb.save(response)
     wb.close()
 

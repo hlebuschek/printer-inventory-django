@@ -5,11 +5,9 @@ Handles listing, adding, editing, deleting printers and running inventory scans.
 """
 
 import logging
-import os
 import threading
 from concurrent.futures import ThreadPoolExecutor
 
-from django.conf import settings
 from django.contrib import messages
 from django.contrib.auth.decorators import login_required, permission_required
 from django.db.models.functions import TruncDate
@@ -336,9 +334,10 @@ def poll_printer(request, printer_id):
     if not success:
         return JsonResponse({"success": False, "error": error_message}, status=400)
 
-    # Обновляем данные принтера
+    # Обновляем данные принтера: только поля правил парсинга (серийник, MAC), не любой атрибут модели
+    rule_fields = {name for name, _ in WebParsingRule.FIELD_CHOICES}
     for field_name, value in results.items():
-        if hasattr(printer, field_name):
+        if field_name in rule_fields and hasattr(printer, field_name):
             setattr(printer, field_name, value)
 
     printer.save()
@@ -364,24 +363,12 @@ def poll_printer(request, printer_id):
         except Exception as e:
             logger.error(f"poll_printer: ошибка синхронизации с monthly_report: {e}", exc_info=True)
 
-    # Экспортируем в XML
+    # Экспортируем в XML (имя файла из серийника санитизирует _save_xml_export)
     try:
+        from ..services import _save_xml_export
         from ..web_parser import export_to_xml
 
-        xml_content = export_to_xml(printer, results)
-
-        # Создаем папку если не существует
-        xml_export_dir = os.path.join(settings.MEDIA_ROOT, "xml_exports")
-        os.makedirs(xml_export_dir, exist_ok=True)
-
-        # Сохраняем только последний файл (без даты в имени)
-        xml_filename = f"{printer.serial_number}.xml"
-        xml_filepath = os.path.join(xml_export_dir, xml_filename)
-
-        with open(xml_filepath, "w", encoding="utf-8") as f:
-            f.write(xml_content)
-
-        logger.info(f"✓ XML exported: {xml_filename}")
+        _save_xml_export(printer, export_to_xml(printer, results))
 
     except Exception as e:
         logger.error(f"Error exporting XML: {e}")

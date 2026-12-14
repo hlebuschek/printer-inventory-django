@@ -14,6 +14,7 @@ from datetime import date, timedelta
 
 from django.db.models import Count, F, Max, Sum
 from django.utils import timezone
+from printer_inventory.excel_safety import neutralize_formulas
 
 logger = logging.getLogger(__name__)
 
@@ -753,6 +754,7 @@ def build_statistics_workbook(org_id=None, days=7, months=0, month_from=None, mo
 
     progress(98, "Формирую файл…")
     buf = io.BytesIO()
+    neutralize_formulas(wb)
     wb.save(buf)
     buf.seek(0)
 

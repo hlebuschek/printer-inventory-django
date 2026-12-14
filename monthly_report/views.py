@@ -976,7 +976,7 @@ def api_reset_manual_flag(request, pk: int):
     from .models import MonthControl
 
     mc = MonthControl.objects.filter(month=obj.month).first()
-    if mc and not mc.is_editable:
+    if not (mc and mc.is_editable):  # как в api_update_counters: без MonthControl месяц закрыт
         return JsonResponse({"ok": False, "error": "Месяц закрыт для редактирования"}, status=403)
 
     try:
@@ -2159,6 +2159,11 @@ def reset_manual_flags(request):
         report = MonthlyReport.objects.get(pk=report_id)
     except MonthlyReport.DoesNotExist:
         return JsonResponse({"success": False, "error": "Отчет не найден"}, status=404)
+
+    # Сброс переписывает счётчики конца месяца — только в открытом месяце
+    mc = MonthControl.objects.filter(month=report.month).first()
+    if not (mc and mc.is_editable):
+        return JsonResponse({"success": False, "error": "Месяц закрыт для редактирования"}, status=403)
 
     # Список полей для сброса
     counter_fields = [

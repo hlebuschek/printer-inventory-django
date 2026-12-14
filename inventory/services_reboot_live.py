@@ -176,10 +176,10 @@ def _ensure_reaper():
 
 
 def start(user_id, printer, data: Dict, username: str, password: str, chain: str, driver_factory=None) -> "LiveSession":
-    from .web_parser import create_selenium_driver, validate_printer_url
+    from .web_parser import create_selenium_driver, join_printer_url, printer_base_url, validate_printer_url
 
-    base_url = f"{data.get('protocol') or 'http'}://{printer.ip_address}"
-    start_url = base_url + (data.get("start_path") or "/")
+    base_url = printer_base_url(printer, data.get("protocol") or "http")
+    start_url = join_printer_url(base_url, data.get("start_path") or "/")
     ok, err = validate_printer_url(start_url)
     if not ok:
         raise ValueError(err)
@@ -416,7 +416,9 @@ def navigate(sess: "LiveSession", action: str, start_path: str = "/") -> Dict:
     with sess.lock:
         d.switch_to.default_content()
         if action == "restart":
-            d.get(sess.base_url + (start_path or "/"))
+            from .web_parser import join_printer_url
+
+            d.get(join_printer_url(sess.base_url, start_path or "/"))
             _wait_ready(d)
             sess.rec_frame = []
         elif action in ("scroll_down", "scroll_up"):
