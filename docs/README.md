@@ -163,10 +163,31 @@ Keycloak OIDC → Проверка белого списка → Django User →
 
 ```
 docs/
-├── README.md (этот файл)
+├── README.md (этот файл, оглавление)
 ├── QUICK_REFERENCE.md (краткое руководство)
 ├── CODEBASE_OVERVIEW.md (комплексный справочник)
-└── ERROR_HANDLING.md (паттерны обработки ошибок)
+├── ERROR_HANDLING.md (паттерны обработки ошибок)
+├── API_DOCUMENTATION.md (REST API)
+├── AUTO_LINKING_DEVICES.md (автопривязка устройств к договорам)
+├── MONTHLY_REPORT_VUE.md (ежемесячный отчёт, фронтенд)
+├── REALTIME_UPDATES.md (WebSocket-обновления)
+├── SPEC_CACHE_FIX.md (кэш спецификаций)
+├── SAFARI_KEYCLOAK_FIX.md (Safari + Keycloak)
+├── USB_AGENT_INTEGRATION_PLAN.md (USB-агент PrinterCollector)
+├── SECURITY_AUDIT.md, SECURITY_TODO.md (аудит безопасности и открытые пункты)
+├── Celery и очереди:
+│   ├── TROUBLESHOOTING_QUEUE.md (начинать с него)
+│   ├── QUEUE_FIX_QUICK.md, QUEUE_OVERFLOW_FIX.md, CELERY_QUEUE_OVERFLOW.md
+│   └── FIX_LOW_PRIORITY_WORKER.md, SYSTEMD_CELERY_FIX.md
+├── Офлайн-установка:
+│   └── QUICK_START_OFFLINE.md, NPM_OFFLINE_INSTALL.md, NODE_VERSION_COMPATIBILITY.md
+└── archive/ (выполненные миграции и разовые исправления, только для истории)
+
+scripts/
+├── glpi/ (очистка и поиск задач GLPI в Redis, run_glpi_check.sh)
+├── ops/ (диагностика воркеров и миграций, аварийный перезапуск Celery, FUSE GLPI Agent)
+├── okdesk/ (экспорт/импорт серийников заявок через CSV)
+└── *.py (автономные проверки на принтерах: PJL, IPP, USB-агент)
 
 printer_inventory/
 ├── settings.py (23KB - вся конфигурация)

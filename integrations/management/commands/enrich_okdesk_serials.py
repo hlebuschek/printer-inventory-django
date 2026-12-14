@@ -66,7 +66,7 @@ class Command(BaseCommand):
             action="store_true",
             help="Не ходить в Okdesk API: только релинковать orphan-строки на ContractDevice "
             "по уже сохранённому полю serial_numbers. Быстрый путь для пост-миграционного "
-            "переноса данных через CSV (см. import_okdesk_serials.py).",
+            "переноса данных через CSV (см. manage.py import_okdesk_serials).",
         )
         parser.add_argument(
             "--provider",

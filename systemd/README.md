@@ -52,14 +52,14 @@ ExecStopPost=/usr/bin/pkill -9 -f "celery.*worker"
 
 ```bash
 # Проверка ДО
-./diagnose_workers.sh
+scripts/ops/diagnose_workers.sh
 
 # Restart
 sudo systemctl restart celery-worker.service
 sleep 5
 
 # Проверка ПОСЛЕ
-./diagnose_workers.sh
+scripts/ops/diagnose_workers.sh
 
 # Количество процессов НЕ должно расти!
 ```

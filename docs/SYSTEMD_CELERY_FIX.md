@@ -54,7 +54,7 @@ cd /var/www/printer-inventory
 git pull origin claude/fork-report-pagination-bmDUR
 
 # Запустите экстренное исправление
-./fix_celery_emergency.sh
+scripts/ops/fix_celery_emergency.sh
 ```
 
 Скрипт выполнит:
@@ -133,7 +133,7 @@ sudo systemctl start celery-beat.service
 sleep 3
 
 # Проверить
-./diagnose_workers.sh
+scripts/ops/diagnose_workers.sh
 ```
 
 ---
@@ -144,14 +144,14 @@ sleep 3
 
 ```bash
 # Запишите количество процессов
-./diagnose_workers.sh
+scripts/ops/diagnose_workers.sh
 
 # Сделайте restart
 sudo systemctl restart celery-worker.service
 sleep 5
 
 # Проверьте снова
-./diagnose_workers.sh
+scripts/ops/diagnose_workers.sh
 
 # Количество процессов НЕ должно расти!
 # Должно быть ~6-8 процессов (не 40+)
@@ -354,7 +354,7 @@ A: При настройках из `start_workers.sh`:
 
 A:
 1. Используйте правильный `KillMode=mixed`
-2. Периодически проверяйте `./diagnose_workers.sh`
+2. Периодически проверяйте `scripts/ops/diagnose_workers.sh`
 3. Настройте мониторинг (Grafana/Prometheus)
 4. Не делайте частые restart без необходимости
 
@@ -374,7 +374,7 @@ A:
 - `docs/CELERY_QUEUE_OVERFLOW.md` - Переполнение очереди
 - `docs/TROUBLESHOOTING_QUEUE.md` - Общие проблемы с очередью
 - `start_workers.sh` - Скрипт запуска workers
-- `diagnose_workers.sh` - Диагностика состояния workers
+- `scripts/ops/diagnose_workers.sh` - Диагностика состояния workers
 
 ---
 
@@ -382,7 +382,7 @@ A:
 
 При проблемах предоставьте:
 
-1. Вывод `./diagnose_workers.sh` ДО и ПОСЛЕ restart
+1. Вывод `scripts/ops/diagnose_workers.sh` ДО и ПОСЛЕ restart
 2. Содержимое `/etc/systemd/system/celery-*.service`
 3. Логи: `sudo journalctl -u celery-worker -n 200`
 4. Вывод: `ps aux | grep celery | wc -l`

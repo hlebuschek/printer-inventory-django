@@ -2,8 +2,8 @@
 # Диагностика состояния миграций на сервере. Только чтение: ничего не мигрирует,
 # не пишет в БД и не создаёт файлы миграций.
 #
-#   ./diagnose_migrations.sh              # /var/www/printer-inventory
-#   PROJECT_DIR=/path/to/proj ./diagnose_migrations.sh
+#   scripts/ops/diagnose_migrations.sh              # /var/www/printer-inventory
+#   PROJECT_DIR=/path/to/proj scripts/ops/diagnose_migrations.sh
 
 PROJECT_DIR="${PROJECT_DIR:-/var/www/printer-inventory}"
 VENV="${VENV:-$PROJECT_DIR/.venv}"

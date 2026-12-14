@@ -6,15 +6,19 @@
   - и где serial_numbers сейчас пустой (по умолчанию)
 
 Использование:
-    python import_okdesk_serials.py okdesk_serials.csv             # dry-run по умолчанию
-    python import_okdesk_serials.py okdesk_serials.csv --apply     # реально записать
-    python import_okdesk_serials.py okdesk_serials.csv --apply --force
+    python scripts/okdesk/import_okdesk_serials.py okdesk_serials.csv             # dry-run по умолчанию
+    python scripts/okdesk/import_okdesk_serials.py okdesk_serials.csv --apply     # реально записать
+    python scripts/okdesk/import_okdesk_serials.py okdesk_serials.csv --apply --force
                                     # перезаписать даже если на проде уже есть serial_numbers
 """
 
 import csv
 import os
 import sys
+from pathlib import Path
+
+# Корень проекта в sys.path: скрипт лежит в scripts/okdesk/, а импортирует printer_inventory
+sys.path.insert(0, str(Path(__file__).resolve().parents[2]))
 
 os.environ.setdefault("DJANGO_SETTINGS_MODULE", "printer_inventory.settings")
 import django  # noqa: E402
@@ -28,7 +32,7 @@ from integrations.models import OkdeskIssue  # noqa: E402
 
 def main():
     if len(sys.argv) < 2:
-        print("Usage: python import_okdesk_serials.py <csv_path> [--apply] [--force]")
+        print("Usage: python scripts/okdesk/import_okdesk_serials.py <csv_path> [--apply] [--force]")
         sys.exit(1)
 
     csv_path = sys.argv[1]
