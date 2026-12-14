@@ -246,7 +246,7 @@ static/dist/                      # Built assets (gitignored)
 
 ### Documentation
 
-- **Migration Status:** [`docs/VUE_MIGRATION_COMPLETE.md`](docs/VUE_MIGRATION_COMPLETE.md)
+- **Migration Status:** [`docs/archive/VUE_MIGRATION_COMPLETE.md`](docs/archive/VUE_MIGRATION_COMPLETE.md)
 - **Monthly Report:** [`docs/MONTHLY_REPORT_VUE.md`](docs/MONTHLY_REPORT_VUE.md)
 - **Frontend Guide:** [`frontend/README.md`](frontend/README.md)
 
@@ -319,7 +319,7 @@ See `docs/ERROR_HANDLING.md` for complete documentation.
 #### Разработка
 - **[docs/WEBPARSER_WORKFLOW.md](docs/WEBPARSER_WORKFLOW.md)** - Работа с Web Parser
 - **[docs/ERROR_HANDLING.md](docs/ERROR_HANDLING.md)** - Обработка ошибок
-- **[docs/VUE_MIGRATION_COMPLETE.md](docs/VUE_MIGRATION_COMPLETE.md)** - Миграция на Vue.js
+- **[docs/archive/VUE_MIGRATION_COMPLETE.md](docs/archive/VUE_MIGRATION_COMPLETE.md)** - Миграция на Vue.js
 - **[docs/MONTHLY_REPORT_VUE.md](docs/MONTHLY_REPORT_VUE.md)** - Vue.js компоненты отчётов
 - **[docs/API_DOCUMENTATION.md](docs/API_DOCUMENTATION.md)** - API документация (Swagger UI)
 

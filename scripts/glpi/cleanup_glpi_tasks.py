@@ -3,7 +3,7 @@
 Скрипт для очистки застрявших GLPI задач из очереди Redis.
 
 Использование:
-    python cleanup_glpi_tasks.py [--dry-run]
+    python scripts/glpi/cleanup_glpi_tasks.py [--dry-run]
 
     --dry-run: Показать что будет удалено, но не удалять
 """

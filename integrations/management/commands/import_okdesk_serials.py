@@ -2,7 +2,7 @@
 Импорт серийников Okdesk-заявок из CSV на проде.
 
 Используется после миграций 0009/0010, когда на проде у большинства orphan-строк
-serial_numbers пустой. CSV генерируется на dev через export_okdesk_serials.py.
+serial_numbers пустой. CSV генерируется на dev через scripts/okdesk/export_okdesk_serials.py.
 
 Делает за один проход:
   1) обновляет serial_numbers в существующих OkdeskIssue по issue_id;

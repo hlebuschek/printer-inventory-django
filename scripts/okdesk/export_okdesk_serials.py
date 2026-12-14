@@ -2,16 +2,20 @@
 Экспорт серийников Okdesk-заявок в CSV (локально).
 
 Выгружает все заявки, у которых serial_numbers заполнен.
-Файл потом переносится на прод и применяется через import_okdesk_serials.py.
+Файл потом переносится на прод и применяется через manage.py import_okdesk_serials.
 
 Использование:
-    python export_okdesk_serials.py                 # → okdesk_serials.csv
-    python export_okdesk_serials.py /tmp/out.csv    # произвольный путь
+    python scripts/okdesk/export_okdesk_serials.py                 # → okdesk_serials.csv
+    python scripts/okdesk/export_okdesk_serials.py /tmp/out.csv    # произвольный путь
 """
 
 import csv
 import os
 import sys
+from pathlib import Path
+
+# Корень проекта в sys.path: скрипт лежит в scripts/okdesk/, а импортирует printer_inventory
+sys.path.insert(0, str(Path(__file__).resolve().parents[2]))
 
 os.environ.setdefault("DJANGO_SETTINGS_MODULE", "printer_inventory.settings")
 import django  # noqa: E402

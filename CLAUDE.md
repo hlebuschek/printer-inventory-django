@@ -18,7 +18,7 @@ Django 6.0 + PostgreSQL + Redis + Celery + Channels + Keycloak/OIDC + Vue 3 + Vi
 
 **Auth:** Keycloak OIDC → `AllowedUser` whitelist → группа "Наблюдатель" новым. `AjaxSessionRefreshMiddleware` для OIDC refresh в AJAX. Cookie: dev — `SameSite=Lax` + `localhost`; prod — `SameSite=None` + `Secure=True`.
 
-**USB-опрос:** помимо сетевых (SNMP/Web) есть локальные USB-принтеры. Они опрашиваются внешним агентом (PrinterCollector), который шлёт показания в API. Модель `USBAgent` (auth по SHA-256 хэшу токена, `agent_id`, `last_seen`). У `Printer`: `connection_type` (NETWORK/USB), `polling_method` (`SNMP`/`WEB`/`USB_API`), `usb_identifier`. USB-принтеры используют placeholder-IP; серийник уникален среди активных USB. Детальный план — `USB_AGENT_INTEGRATION_PLAN.md`.
+**USB-опрос:** помимо сетевых (SNMP/Web) есть локальные USB-принтеры. Они опрашиваются внешним агентом (PrinterCollector), который шлёт показания в API. Модель `USBAgent` (auth по SHA-256 хэшу токена, `agent_id`, `last_seen`). У `Printer`: `connection_type` (NETWORK/USB), `polling_method` (`SNMP`/`WEB`/`USB_API`), `usb_identifier`. USB-принтеры используют placeholder-IP; серийник уникален среди активных USB. Детальный план — `docs/USB_AGENT_INTEGRATION_PLAN.md`.
 
 **supplies_report:** отчёты по расходным материалам с автоотправкой по расписанию (`dispatch_due_supplies_reports`, флаг `SUPPLIES_REPORT_AUTOSEND_ENABLED`, требует настроенный SMTP).
 

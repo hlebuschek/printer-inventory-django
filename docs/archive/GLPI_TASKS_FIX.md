@@ -40,17 +40,17 @@ from integrations.tasks import (  # noqa: F401
 #### Вариант 1: Bash скрипт (быстрый)
 
 ```bash
-./cleanup_glpi_tasks.sh
+scripts/glpi/cleanup_glpi_tasks.sh
 ```
 
 #### Вариант 2: Python скрипт (рекомендуемый)
 
 ```bash
 # Предварительный просмотр
-python cleanup_glpi_tasks.py --dry-run
+python scripts/glpi/cleanup_glpi_tasks.py --dry-run
 
 # Очистка
-python cleanup_glpi_tasks.py
+python scripts/glpi/cleanup_glpi_tasks.py
 ```
 
 ### 3. Перезапуск workers
@@ -72,10 +72,10 @@ sudo systemctl restart celery-worker*
 
 ```bash
 # Проверка задач в очереди
-./find_glpi_tasks.sh
+scripts/glpi/find_glpi_tasks.sh
 
 # Проверка workers
-./diagnose_workers.sh
+scripts/ops/diagnose_workers.sh
 
 # Проверка логов
 tail -f logs/celery.log | grep -i glpi
@@ -89,13 +89,13 @@ tail -f logs/celery.log | grep -i glpi
 
 ```bash
 # Запуск с отображением прогресса (рекомендуется после релиза)
-./run_glpi_check.sh sync
+scripts/glpi/run_glpi_check.sh sync
 
 # Запуск в фоне
-./run_glpi_check.sh async
+scripts/glpi/run_glpi_check.sh async
 
 # Проверка статуса
-./run_glpi_check.sh status TASK_ID
+scripts/glpi/run_glpi_check.sh status TASK_ID
 ```
 
 ### Запуск через management команду
@@ -194,7 +194,7 @@ CELERY_BEAT_SCHEDULE = {
 
 ```bash
 # Каждые 6 часов
-0 */6 * * * cd /path/to/project && ./find_glpi_tasks.sh >> logs/glpi_tasks_monitor.log 2>&1
+0 */6 * * * cd /path/to/project && scripts/glpi/find_glpi_tasks.sh >> logs/glpi_tasks_monitor.log 2>&1
 ```
 
 ### Алерты
@@ -258,9 +258,9 @@ def check_all_devices_in_glpi(self):
 
 ### Утилиты
 - `integrations/management/commands/check_glpi.py` - management команда с прогресс-баром
-- `run_glpi_check.sh` - быстрый запуск проверки
-- `cleanup_glpi_tasks.py` - очистка застрявших задач
-- `cleanup_glpi_tasks.sh` - альтернативный скрипт очистки
+- `scripts/glpi/run_glpi_check.sh` - быстрый запуск проверки
+- `scripts/glpi/cleanup_glpi_tasks.py` - очистка застрявших задач
+- `scripts/glpi/cleanup_glpi_tasks.sh` - альтернативный скрипт очистки
 
 ## Изменения (Changelog)
 
@@ -277,14 +277,14 @@ def check_all_devices_in_glpi(self):
 - ➕ Management команда `python manage.py check_glpi` с поддержкой:
   - `--sync` - синхронный режим с прогресс-баром
   - `--status TASK_ID` - проверка статуса задачи
-- ➕ Скрипт `run_glpi_check.sh` для быстрого запуска
+- ➕ Скрипт `scripts/glpi/run_glpi_check.sh` для быстрого запуска
 - ➕ Подробное логирование конфликтов и ошибок
 
 **Файлы:**
 - `printer_inventory/settings.py`: изменена очередь на `high_priority`
 - `integrations/tasks.py`: улучшено логирование
 - `integrations/management/commands/check_glpi.py`: новая команда
-- `run_glpi_check.sh`: новый скрипт
+- `scripts/glpi/run_glpi_check.sh`: новый скрипт
 
 ### v1.0 - Исправление регистрации задач
 
@@ -297,14 +297,14 @@ def check_all_devices_in_glpi(self):
 
 **Файлы:**
 - `printer_inventory/celery.py`: добавлен импорт
-- `cleanup_glpi_tasks.py`: новый скрипт
-- `cleanup_glpi_tasks.sh`: новый скрипт
+- `scripts/glpi/cleanup_glpi_tasks.py`: новый скрипт
+- `scripts/glpi/cleanup_glpi_tasks.sh`: новый скрипт
 
 ## Контакты
 
 При возникновении проблем:
 1. Проверьте логи workers: `journalctl -u celery-worker* -n 100`
-2. Запустите проверку вручную: `./run_glpi_check.sh sync`
+2. Запустите проверку вручную: `scripts/glpi/run_glpi_check.sh sync`
 3. Проверьте подключение к GLPI: `python manage.py sync_glpi --limit 1 --force`
 4. Проверьте Redis: `redis-cli -n 3 INFO`
 5. Проверьте логи Celery: `tail -f logs/celery.log | grep -i glpi`

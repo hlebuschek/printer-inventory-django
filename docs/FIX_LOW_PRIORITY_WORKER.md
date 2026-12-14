@@ -22,7 +22,7 @@ ps aux | grep "celery.*worker.*low_priority" | grep -v grep
 Или используйте скрипт диагностики:
 
 ```bash
-./diagnose_workers.sh
+scripts/ops/diagnose_workers.sh
 ```
 
 ## 🚀 Решение 1: Быстрый запуск (5 минут)
@@ -33,7 +33,7 @@ ps aux | grep "celery.*worker.*low_priority" | grep -v grep
 cd /var/www/printer-inventory
 source .venv/bin/activate
 
-./start_low_priority_worker.sh
+scripts/ops/start_low_priority_worker.sh
 ```
 
 Скрипт:
@@ -82,7 +82,7 @@ nohup ./start_workers.sh > logs/celery.log 2>&1 &
 
 # 3. Проверить что запустились ВСЕ workers
 sleep 3
-./diagnose_workers.sh
+scripts/ops/diagnose_workers.sh
 ```
 
 **Должно быть запущено:**
@@ -280,7 +280,7 @@ A:
 ## 📞 Поддержка
 
 При проблемах предоставьте:
-1. Вывод `./diagnose_workers.sh`
+1. Вывод `scripts/ops/diagnose_workers.sh`
 2. Логи: `logs/celery_low.log` (последние 100 строк)
 3. Размер очереди: `redis-cli -n 3 LLEN low_priority`
 4. Вывод: `ps aux | grep celery | grep -v grep`

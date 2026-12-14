@@ -197,7 +197,7 @@ echo "   sudo systemctl restart celery-worker.service"
 echo ""
 echo "4. Тест повторного restart (через 2 минуты):"
 echo "   sudo systemctl restart celery-worker.service"
-echo "   ./diagnose_workers.sh"
+echo "   scripts/ops/diagnose_workers.sh"
 echo "   # Количество процессов НЕ должно расти!"
 echo ""
 

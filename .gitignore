@@ -54,6 +54,7 @@ static/dist/
 pip_packages/
 pip_packages.zip
 pip_packages*.tar.gz
+*.zip
 
 # Redis runtime dump
 dump.rdb
