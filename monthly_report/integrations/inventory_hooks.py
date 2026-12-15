@@ -120,6 +120,12 @@ def on_inventory_snapshot_saved(sender, instance, created, **kwargs):
 
             MonthlyReport.objects.bulk_update(updated_reports, actual_fields)
 
+            # bulk_update не шлёт post_save - кэш метрик месяца (device_ip, счётчики) сбрасываем явно
+            from ..views import invalidate_month_metrics_cache
+
+            for month in {report.month for report in updated_reports}:
+                invalidate_month_metrics_cache(month)
+
             logger.info(f"Автосинхронизация: обновлено {len(updated_reports)} записей для принтера {serial_number}")
 
             # Опционально: пересчитываем группы

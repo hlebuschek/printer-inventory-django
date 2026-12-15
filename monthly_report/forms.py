@@ -469,6 +469,11 @@ class ExcelUploadForm(forms.Form):
 
             recompute_month(month)
 
+            # bulk_create не шлёт post_save - кэш метрик месяца сбрасываем явно
+            from .views import invalidate_month_metrics_cache
+
+            invalidate_month_metrics_cache(month)
+
         # ---- зафиксировать режим редактирования и публикацию для месяца ----
         allow = self.cleaned_data.get("allow_edit", False)
         edit_until = self.cleaned_data.get("edit_until")
