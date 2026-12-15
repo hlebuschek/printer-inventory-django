@@ -130,6 +130,17 @@
                       {{ month.auto_fill_actual_percentage }}%
                     </span>
                   </div>
+                  <div
+                    v-if="month.auto_fill_plus_unchanged_percentage !== undefined && month.auto_fill_plus_unchanged_percentage !== null"
+                    class="d-flex justify-content-between align-items-center"
+                  >
+                    <span class="small text-muted" title="Фактически + позиции, у которых конечный счётчик за месяц не изменился (склад, простой). Остаток до 100% - позиции, которые реально заполняют вручную. Точное значение - после заполнения месяца.">
+                      <i class="bi bi-box-seam"></i> Факт + без изменений
+                    </span>
+                    <span class="small fw-semibold text-success">
+                      {{ month.auto_fill_plus_unchanged_percentage }}%
+                    </span>
+                  </div>
                 </div>
 
                 <!-- Diff с предыдущим месяцем -->
