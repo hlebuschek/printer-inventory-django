@@ -27,7 +27,7 @@
       </div>
 
       <div class="ms-auto d-flex align-items-center small text-muted">
-        <span>{{ visibleCount }} из {{ months.length }}</span>
+        <span v-if="!loading">{{ visibleCount }} из {{ months.length }}</span>
       </div>
 
       <a
@@ -48,10 +48,49 @@
       </button>
     </div>
 
-    <!-- Loading state -->
-    <div v-if="loading" class="text-center py-5">
-      <div class="spinner-border text-primary" role="status">
+    <!-- Loading state: каркас карточек вместо спиннера. Появляется только если ответ дольше
+         SKELETON_DELAY_MS - при горячем кэше данные приходят раньше и ничего не мигает. -->
+    <div v-if="loading">
+      <div
+        v-if="showSkeleton"
+        class="row row-cols-1 row-cols-sm-2 row-cols-md-3 row-cols-lg-4 g-3"
+        role="status"
+        aria-busy="true"
+      >
         <span class="visually-hidden">Загрузка...</span>
+        <div v-for="n in SKELETON_CARDS" :key="n" class="col" aria-hidden="true">
+          <div class="card shadow-sm month-card month-card-skeleton h-100">
+            <div class="card-body placeholder-glow">
+              <div class="d-flex align-items-start justify-content-between">
+                <div class="w-50">
+                  <span class="placeholder placeholder-xs col-4"></span>
+                  <span class="placeholder col-9 d-block mt-1"></span>
+                </div>
+                <span class="placeholder col-4 rounded-pill"></span>
+              </div>
+              <div class="mt-3 pt-2 border-top">
+                <div class="d-flex justify-content-between mb-1">
+                  <span class="placeholder placeholder-sm col-4"></span>
+                  <span class="placeholder placeholder-sm col-2"></span>
+                </div>
+                <span class="placeholder d-block w-100 skeleton-progress"></span>
+                <div v-for="row in 3" :key="row" class="d-flex justify-content-between mt-2">
+                  <span class="placeholder placeholder-sm col-5"></span>
+                  <span class="placeholder placeholder-sm col-2"></span>
+                </div>
+                <span class="placeholder placeholder-sm col-4 d-block mt-3"></span>
+                <span class="placeholder placeholder-sm col-4 d-block mt-2"></span>
+                <span class="placeholder placeholder-sm col-5 d-block mt-2"></span>
+                <div class="d-flex justify-content-between align-items-center mt-3">
+                  <span class="placeholder placeholder-sm col-4"></span>
+                  <span class="d-flex gap-1 col-4 justify-content-end">
+                    <span v-for="btn in 3" :key="btn" class="placeholder skeleton-btn"></span>
+                  </span>
+                </div>
+              </div>
+            </div>
+          </div>
+        </div>
       </div>
     </div>
 
@@ -1233,6 +1272,10 @@ const { showToast } = useToast()
 
 const months = ref([])
 const loading = ref(true)
+// Каркас загрузки: показываем только если ответ дольше задержки, иначе он лишь мигнёт
+const SKELETON_DELAY_MS = 200
+const SKELETON_CARDS = 8
+const showSkeleton = ref(false)
 const permissions = ref({})
 
 // Users modal
@@ -1357,6 +1400,9 @@ const sortedUsers = computed(() => {
 // Fetch months data
 async function fetchMonths() {
   loading.value = true
+  const skeletonTimer = setTimeout(() => {
+    showSkeleton.value = true
+  }, SKELETON_DELAY_MS)
   try {
     const response = await fetch('/monthly-report/api/months/')
     const data = await response.json()
@@ -1368,6 +1414,8 @@ async function fetchMonths() {
   } catch (error) {
     console.error('Error loading months:', error)
   } finally {
+    clearTimeout(skeletonTimer)
+    showSkeleton.value = false
     loading.value = false
   }
 }
@@ -1872,6 +1920,24 @@ onMounted(() => {
 
 .month-badge {
   font-weight: 600;
+}
+
+/* Каркас загрузки: без «подпрыгивания» при наведении, полоса - как progress в карточке */
+.month-card-skeleton:hover {
+  transform: none;
+  box-shadow: 0 0.125rem 0.25rem rgba(0, 0, 0, 0.075);
+}
+
+.month-card-skeleton .skeleton-progress {
+  height: 5px;
+  min-height: 5px;
+  border-radius: 0.25rem;
+}
+
+.month-card-skeleton .skeleton-btn {
+  width: 32px;
+  height: 30px;
+  border-radius: 0.375rem;
 }
 
 /* Название месяца черное */

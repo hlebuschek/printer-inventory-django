@@ -54,9 +54,13 @@
     <!-- Toolbar -->
     <div class="d-flex gap-2 align-items-center mb-3">
       <!-- Filtered count badge -->
-      <div v-if="!loading" class="me-2">
-        <span class="badge bg-secondary-subtle text-secondary-emphasis fs-6" title="Количество записей после применения фильтров">
+      <!-- До первой загрузки - полоса того же размера, при перезагрузке - прежнее число (поиск не сдвигается) -->
+      <div class="me-2">
+        <span v-if="hasLoadedOnce" class="badge bg-secondary-subtle text-secondary-emphasis fs-6" title="Количество записей после применения фильтров">
           <i class="bi bi-funnel"></i> {{ pagination.total }} {{ getRecordsLabel(pagination.total) }}
+        </span>
+        <span v-else class="placeholder-glow">
+          <span class="placeholder rounded badge-skeleton"></span>
         </span>
       </div>
 
@@ -208,10 +212,25 @@
       </div>
     </div>
 
-    <!-- Loading state -->
-    <div v-if="loading" class="text-center py-5">
-      <div class="spinner-border text-primary" role="status">
+    <!-- Loading state: каркас - та же MonthReportTable (шапка, ширины и порядок колонок совпадают),
+         вместо строк серые полосы. При первой загрузке появляется с задержкой SKELETON_DELAY_MS,
+         при перезагрузке (фильтр, страница) - сразу, чтобы таблица не схлопывалась в пустое место. -->
+    <div v-if="loading">
+      <div v-if="showSkeleton" role="status" aria-busy="true">
         <span class="visually-hidden">Загрузка...</span>
+        <MonthReportTable
+          skeleton
+          :reports="[]"
+          :choices="mergedChoices"
+          :permissions="permissions"
+          :is-editable="isEditable"
+          :current-sort="currentSort"
+          :active-filters="activeFilters"
+          :column-filter-state="columnFilterState"
+          :columns="columns"
+          :year="year"
+          :month="month"
+        />
       </div>
     </div>
 
@@ -284,6 +303,12 @@ const props = defineProps({
   month: {
     type: Number,
     default: null
+  },
+  // Статус месяца и права из HTML страницы (MonthDetailView): кнопки и плашки рисуются сразу,
+  // а не после загрузки таблицы - иначе таблица прыгает вниз
+  initialData: {
+    type: Object,
+    default: () => ({})
   }
 })
 
@@ -408,13 +433,18 @@ function handleColumnReorder(fromKey, toKey) {
 
 const reports = ref([])
 const choices = ref({})
-const permissions = ref({})
-const isEditable = ref(false)
-const editUntil = ref(null)
+const permissions = ref(props.initialData.permissions || {})
+const isEditable = ref(Boolean(props.initialData.is_editable))
+const editUntil = ref(props.initialData.edit_until || null)
 const loading = ref(true)
+// Каркас загрузки: при первой загрузке - только если ответ дольше задержки (иначе лишь мигнёт)
+const SKELETON_DELAY_MS = 200
+const showSkeleton = ref(false)
+const hasLoadedOnce = ref(false)
+let skeletonTimer = null
 const syncing = ref(false)
-const autoSyncEnabled = ref(true)
-const isPublished = ref(false)
+const autoSyncEnabled = ref(props.initialData.auto_sync_enabled ?? true)
+const isPublished = ref(Boolean(props.initialData.is_published))
 
 // WebSocket для real-time обновлений
 let websocket = null
@@ -584,6 +614,14 @@ async function loadReports() {
   }
 
   loading.value = true
+  clearTimeout(skeletonTimer)
+  if (hasLoadedOnce.value) {
+    showSkeleton.value = true
+  } else {
+    skeletonTimer = setTimeout(() => {
+      showSkeleton.value = true
+    }, SKELETON_DELAY_MS)
+  }
   try {
     const params = new URLSearchParams()
     Object.keys(filters).forEach(key => {
@@ -623,6 +661,9 @@ async function loadReports() {
     console.error('Error loading reports:', error)
     showToast('Ошибка', 'Не удалось загрузить данные', 'error')
   } finally {
+    clearTimeout(skeletonTimer)
+    showSkeleton.value = false
+    hasLoadedOnce.value = true
     loading.value = false
   }
 }
@@ -1067,6 +1108,14 @@ onUnmounted(() => {
 <style scoped>
 .month-detail-page {
   padding: 2rem 0 5rem 0; /* Увеличенные отступы для видимости заголовка и пагинации */
+}
+
+/* Полоса на месте бейджа «N записей» до первой загрузки - того же размера */
+.badge-skeleton {
+  display: inline-block;
+  width: 7.5rem;
+  height: 1.9rem;
+  vertical-align: middle;
 }
 
 /* ===== Columns menu styling ===== */

@@ -4,12 +4,19 @@
     <DeviceInfoModal ref="deviceModalRef" />
 
     <!-- No data -->
-    <div v-if="reports.length === 0" class="alert alert-info">
+    <div v-if="reports.length === 0 && !skeleton" class="alert alert-info">
       Нет данных для отображения
     </div>
 
     <!-- Table -->
-    <div v-if="reports.length > 0" ref="tableWrapperRef" class="table-wrapper">
+    <!-- skeleton: каркас загрузки - та же шапка и ширины колонок, вместо строк серые полосы -->
+    <div
+      v-if="reports.length > 0 || skeleton"
+      ref="tableWrapperRef"
+      class="table-wrapper"
+      :class="{ 'table-skeleton': skeleton }"
+      :aria-hidden="skeleton ? 'true' : null"
+    >
       <div ref="tableContainerRef" class="table-responsive">
         <table ref="tableRef" class="table table-sm table-striped table-hover table-bordered align-middle table-fixed">
         <colgroup>
@@ -89,6 +96,16 @@
         </thead>
 
         <tbody>
+          <template v-if="skeleton">
+            <tr v-for="row in SKELETON_ROWS" :key="'skeleton-' + row" class="placeholder-glow">
+              <td><span class="placeholder placeholder-sm col-8"></span></td>
+              <template v-for="(col, i) in orderedColumns" :key="col.key">
+                <td v-show="col.visible">
+                  <span class="placeholder placeholder-sm" :class="SKELETON_WIDTHS[(row + i) % SKELETON_WIDTHS.length]"></span>
+                </td>
+              </template>
+            </tr>
+          </template>
           <tr
             v-for="(report, index) in reports"
             :key="report.id"
@@ -335,8 +352,17 @@ const props = defineProps({
   month: {
     type: Number,
     required: true
+  },
+  // Каркас загрузки: шапка как у настоящей таблицы, строки - серые полосы
+  skeleton: {
+    type: Boolean,
+    default: false
   }
 })
+
+// Строк каркаса - с запасом на весь экран (низ страницы не виден, как с настоящими данными)
+const SKELETON_ROWS = 30
+const SKELETON_WIDTHS = ['col-7', 'col-10', 'col-8', 'col-11', 'col-6', 'col-9']
 
 // Ref на таблицу и контейнеры
 const tableRef = ref(null)
@@ -985,6 +1011,15 @@ onUnmounted(() => {
 </script>
 
 <style scoped>
+/* Каркас загрузки: не реагирует на мышь (фильтры/сортировка заработают в настоящей таблице) */
+.table-skeleton {
+  pointer-events: none;
+}
+
+.table-skeleton td {
+  height: 3.5rem; /* как строка настоящей таблицы с полями счётчиков */
+}
+
 /* =========================
    STICKY HEADER - работает при прокрутке СТРАНИЦЫ
    ========================= */
