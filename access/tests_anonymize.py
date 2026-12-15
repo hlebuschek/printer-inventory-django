@@ -132,3 +132,115 @@ class SqlFunctionTests(TestCase):
         out = self.q("SELECT anon.strip_values(%s::jsonb::text)::jsonb::text", nested)
         self.assertNotIn("Secr3t", out)
         self.assertIn("send_keys", out)
+
+
+class UniqueConflictTests(TestCase):
+    """Нормализация не должна склеивать значения, которые уникальный индекс различает (unique_active_mac на проде)."""
+
+    def setUp(self):
+        with connection.cursor() as cur:
+            cur.execute(anonymize.SETUP_SQL)
+            self.types = anonymize.column_types(cur)
+
+    def run_updates(self, table, phase=1):
+        """Как команда: резерв исходных значений, разведение совпадений, UPDATE."""
+        with connection.cursor() as cur:
+            unique = anonymize.unique_columns(cur)
+            anonymize.reserve_unique_values(cur, unique)
+            split = []
+            for p, t, sql in anonymize.build_updates(self.types, unique):
+                if t == table and p == phase:
+                    split += anonymize.split_unique_conflicts(cur, t, p, self.types, unique)
+                    cur.execute(sql)
+        return split
+
+    def test_mac_in_different_case_on_active_printers(self):
+        from inventory.models import Printer
+
+        a = Printer.objects.create(
+            ip_address="172.18.0.1", serial_number="A1", snmp_community="p", mac_address="aa:bb:cc:dd:ee:ff"
+        )
+        b = Printer.objects.create(
+            ip_address="172.18.0.2", serial_number="B1", snmp_community="p", mac_address="AA:BB:CC:DD:EE:FF"
+        )
+        c = Printer.objects.create(
+            ip_address="172.18.0.3", serial_number="C1", snmp_community="p", mac_address="11-22-33-44-55-66"
+        )
+        split = self.run_updates("inventory_printer")  # без разведения — UniqueViolation
+        self.assertEqual(split, ["inventory_printer.mac_address"])
+        macs = {p.pk: p.mac_address for p in Printer.objects.filter(pk__in=[a.pk, b.pk, c.pk])}
+        self.assertEqual(len(set(macs.values())), 3)
+        for mac in macs.values():
+            self.assertRegex(mac, r"^02:00:")
+        # то же написание в другой таблице и в тексте — та же замена
+        with connection.cursor() as cur:
+            cur.execute(
+                "SELECT anon.mac('aa:bb:cc:dd:ee:ff'), anon.mac('AA-BB-CC-DD-EE-FF'), anon.mac('11:22:33:44:55:66')"
+            )
+            lower, upper_dash, other = cur.fetchone()
+        self.assertEqual(lower, macs[a.pk])
+        self.assertEqual(upper_dash, macs[b.pk])
+        self.assertEqual(other, macs[c.pk])
+
+    def test_usb_serial_with_spaces_and_case(self):
+        from inventory.models import Printer
+
+        common = dict(ip_address="172.18.0.9", snmp_community="p", connection_type="USB")
+        Printer.objects.create(serial_number="abc123", **common)
+        Printer.objects.create(serial_number="ABC123 ", **common)
+        self.assertEqual(self.run_updates("inventory_printer"), ["inventory_printer.serial_number"])
+        serials = list(Printer.objects.filter(connection_type="USB").values_list("serial_number", flat=True))
+        self.assertEqual(len(set(serials)), 2)
+
+    def test_inactive_duplicates_are_not_split(self):
+        """Индекс только по активным: неактивный дубль сохраняет общую замену (связи не рвём зря)."""
+        from inventory.models import Printer
+
+        Printer.objects.create(
+            ip_address="172.18.0.1", serial_number="A1", snmp_community="p", mac_address="aa:bb:cc:dd:ee:ff"
+        )
+        Printer.objects.create(
+            ip_address="172.18.0.2",
+            serial_number="B1",
+            snmp_community="p",
+            mac_address="AA:BB:CC:DD:EE:FF",
+            is_active=False,
+        )
+        self.assertEqual(self.run_updates("inventory_printer"), [])
+        self.assertEqual(len(set(Printer.objects.values_list("mac_address", flat=True))), 1)
+
+    def test_replacement_never_equals_raw_value_of_another_row(self):
+        """Замена 02:00:.. / 10.x не должна совпасть с ещё не заменённым MAC или IP другой строки."""
+        from inventory.models import Printer
+
+        Printer.objects.create(
+            ip_address="172.18.5.5", serial_number="A1", snmp_community="p", mac_address="AA:BB:CC:DD:EE:01"
+        )
+        Printer.objects.create(
+            ip_address="10.0.5.5", serial_number="B1", snmp_community="p", mac_address="02:00:00:00:00:01"
+        )
+        Printer.objects.create(
+            ip_address="10.1.5.5", serial_number="C1", snmp_community="p", mac_address="02:00:00:00:00:02"
+        )
+        raw = set(Printer.objects.values_list("mac_address", "ip_address"))
+        self.run_updates("inventory_printer")
+        new = list(Printer.objects.values_list("mac_address", "ip_address"))
+        self.assertEqual(len({m for m, _ in new}), 3)
+        self.assertEqual(len({ip for _, ip in new}), 3)
+        raw_macs, raw_ips = {m for m, _ in raw}, {ip for _, ip in raw}
+        for mac, ip in new:
+            self.assertNotIn(mac, raw_macs)
+            self.assertNotIn(ip, raw_ips)
+            self.assertFalse(ip.startswith(("10.0.", "10.1.")), ip)  # исходные /16 зарезервированы
+
+    def test_rule_without_dictionary_gets_suffix(self):
+        """identity (своё SQL-правило): sn:abc и sn:ABC в одной сети склеились бы — второму суффикс « #1»."""
+        from inventory.models import DiscoveredDevice, ScanNetwork
+
+        net = ScanNetwork.objects.create(name="n", cidr="172.18.0.0/24")
+        DiscoveredDevice.objects.create(network=net, identity="sn:abc123", ip_address="172.18.0.1")
+        DiscoveredDevice.objects.create(network=net, identity="sn:ABC123", ip_address="172.18.0.2")
+        self.assertEqual(self.run_updates("inventory_discovereddevice"), ["inventory_discovereddevice.identity"])
+        identities = sorted(DiscoveredDevice.objects.values_list("identity", flat=True))
+        self.assertEqual(len(set(identities)), 2)
+        self.assertTrue(identities[1].endswith(" #1"), identities)

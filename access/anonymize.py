@@ -13,7 +13,7 @@
 """
 
 import re
-from typing import Dict, List, Tuple
+from typing import Dict, List, Optional, Tuple
 
 # ──────────────────────────────────────────────────────────────────────────────
 # ПРАВИЛА
@@ -338,6 +338,13 @@ CREATE TABLE anon.counter (kind text PRIMARY KEY, n int NOT NULL);
 -- Тексты ошибок повторяются («XML missing for <IP> after GLPI»): считаем scrub один раз на значение
 CREATE TABLE anon.scrub_cache (old text PRIMARY KEY, new text);
 CREATE TABLE anon.known (lk text, dst text, cyr boolean);  -- заполняет KNOWN_SQL перед вторым проходом
+-- Написания, которые нормализация склеила бы в одну замену, хотя уникальный индекс различает их
+-- («aa:bb:..» и «AA:BB:..» у двух активных принтеров): им — своя замена (split_unique_conflicts)
+CREATE TABLE anon.split (kind text, raw text, PRIMARY KEY (kind, raw));
+-- Исходные значения уникальных столбцов (anon.up): замена не должна совпасть с ещё не заменённой строкой
+CREATE TABLE anon.taken (kind text, dst text, PRIMARY KEY (kind, dst));
+-- Столбцы без справочника (sql:, known): совпавшим значениям — суффикс « #n» (anon.dedup)
+CREATE TABLE anon.fix (tbl text, col text, raw text, n int NOT NULL, PRIMARY KEY (tbl, col, raw));
 
 -- lower/upper не трогают кириллицу в базе с локалью C — нормализуем регистр сами
 CREATE FUNCTION anon.low(p text) RETURNS text LANGUAGE sql IMMUTABLE AS $$
@@ -378,11 +385,27 @@ BEGIN
   IF p_key IS NULL OR btrim(p_key) = '' THEN RETURN p_key; END IF;
   SELECT dst INTO r FROM anon.map WHERE kind = p_kind AND key = p_key;
   IF r IS NOT NULL THEN RETURN r; END IF;
-  INSERT INTO anon.counter AS c VALUES (p_kind, 1) ON CONFLICT (kind) DO UPDATE SET n = c.n + 1 RETURNING c.n INTO k;
-  r := anon.fmt(p_kind, k);
+  LOOP  -- номера, чья замена совпала бы с исходным значением уникального столбца, пропускаем
+    INSERT INTO anon.counter AS c VALUES (p_kind, 1) ON CONFLICT (kind) DO UPDATE SET n = c.n + 1 RETURNING c.n INTO k;
+    r := anon.fmt(p_kind, k);
+    EXIT WHEN NOT EXISTS (SELECT 1 FROM anon.taken WHERE kind = p_kind AND dst = anon.up(r));
+  END LOOP;
   INSERT INTO anon.map VALUES (p_kind, p_key, k, r);
   RETURN r;
 END $$;
+
+CREATE FUNCTION anon.dedup(p_tbl text, p_col text, p_raw text, p_val text, p_max int) RETURNS text LANGUAGE sql STABLE AS $$
+  SELECT coalesce(
+    (SELECT CASE WHEN p_max IS NULL THEN p_val || ' #' || n ELSE left(p_val, p_max - length(' #' || n)) || ' #' || n END
+     FROM anon.fix WHERE tbl = p_tbl AND col = p_col AND raw = p_raw),
+    p_val)
+$$;
+
+-- Ключ справочника: нормализованный, а для написаний из anon.split — отдельный
+CREATE FUNCTION anon.skey(p_kind text, p_raw text, p_key text) RETURNS text LANGUAGE sql STABLE AS $$
+  SELECT CASE WHEN EXISTS (SELECT 1 FROM anon.split WHERE kind = p_kind AND raw = p_raw)
+              THEN p_key || ' #' || p_raw ELSE p_key END
+$$;
 
 CREATE FUNCTION anon.ip(p text) RETURNS text LANGUAGE plpgsql AS $$
 DECLARE parts text[];
@@ -402,7 +425,7 @@ CREATE FUNCTION anon.cidr(p text) RETURNS text LANGUAGE sql AS $$
 $$;
 
 CREATE FUNCTION anon.mac(p text) RETURNS text LANGUAGE sql AS $$
-  SELECT CASE WHEN p IS NULL OR btrim(p) = '' THEN p ELSE anon.m('mac', upper(replace(btrim(p), '-', ':'))) END
+  SELECT CASE WHEN p IS NULL OR btrim(p) = '' THEN p ELSE anon.m('mac', anon.skey('mac', p, upper(replace(btrim(p), '-', ':')))) END
 $$;
 
 CREATE FUNCTION anon.sn_lower(p text) RETURNS text LANGUAGE sql AS $$
@@ -549,7 +572,7 @@ def rule_sql(col: str, rule: str, col_type: str) -> str:
     if rule.startswith("map:"):
         kind = rule[4:]
         key = MAP_KEY.get(kind, "{c}").format(c=c)
-        return f"anon.m('{kind}', {key})"
+        return f"anon.m('{kind}', anon.skey('{kind}', {c}::text, {key}))"
     if rule == "wipe":
         if is_json:
             return f"CASE WHEN {c} IS NULL THEN NULL ELSE '{{}}'::jsonb END"
@@ -582,29 +605,207 @@ def column_types(cur) -> Dict[Tuple[str, str], str]:
     return {(t, c): dt for t, c, dt in cur.fetchall()}
 
 
-def build_updates(types: Dict[Tuple[str, str], str]) -> List[Tuple[int, str, str]]:
+UniqueCols = Dict[Tuple[str, str], Optional[int]]  # (таблица, столбец) под уникальным индексом -> макс. длина
+
+
+def _split_kind(rule: str) -> str:
+    """Вид справочника, в котором значение можно развести своей заменой (anon.split); '' — нельзя."""
+    if rule == "mac":
+        return "mac"
+    if rule.startswith("map:"):
+        return rule[4:]
+    return ""
+
+
+def _dedup_ok(rule: str, col_type: str) -> bool:
+    """Можно ли развести суффиксом « #n» (только текст и только правила без справочника)."""
+    return (
+        not _split_kind(rule)
+        and rule not in ("keep", "wipe", "ip", "cidr")
+        and col_type in ("text", "character varying")
+    )
+
+
+def phase_sets(
+    table: str, phase: int, types: Dict[Tuple[str, str], str], unique: Optional[UniqueCols] = None
+) -> Tuple[Dict[str, str], str]:
+    """({столбец: SQL нового значения}, WHERE) для таблицы и прохода; ({}, "") — менять нечего."""
+    exprs = {}
+    for col, rule in SPEC.get(table, {}).items():
+        if rule == "keep" or (rule in SECOND_PASS) != (phase == 2):
+            continue
+        if (table, col) not in types:
+            raise ValueError(f"в базе нет столбца {table}.{col}")
+        expr = rule_sql(col, rule, types[(table, col)])
+        if unique and (table, col) in unique and _dedup_ok(rule, types[(table, col)]):
+            maxlen = unique[(table, col)]
+            expr = f"anon.dedup('{table}', '{col}', \"{col}\"::text, {expr}, {'NULL' if maxlen is None else maxlen})"
+        exprs[col] = expr
+    # Пустые значения все правила оставляют как есть — не переписываем такие строки
+    # (иначе UPDATE перепишет миллионы строк задач опроса ради пустого agent_id)
+    where = " OR ".join(f"(\"{col}\" IS NOT NULL AND \"{col}\"::text NOT IN ('', '{{}}', '[]'))" for col in exprs)
+    return exprs, where
+
+
+def build_updates(types: Dict[Tuple[str, str], str], unique: Optional[UniqueCols] = None) -> List[Tuple[int, str, str]]:
     """[(проход, таблица, UPDATE ...)] — по одному UPDATE на таблицу и проход."""
     out = []
-    for table, cols in SPEC.items():
+    for table in SPEC:
         if table in TRUNCATE:
             continue
         for phase in (1, 2):
-            sets, changed = [], []
-            for col, rule in cols.items():
-                if rule == "keep" or (rule in SECOND_PASS) != (phase == 2):
-                    continue
-                if (table, col) not in types:
-                    raise ValueError(f"в базе нет столбца {table}.{col}")
-                sets.append(f'"{col}" = {rule_sql(col, rule, types[(table, col)])}')
-                changed.append(col)
-            if sets:
-                # Пустые значения все правила оставляют как есть — не переписываем такие строки
-                # (иначе UPDATE перепишет миллионы строк задач опроса ради пустого agent_id)
-                where = " OR ".join(
-                    f"(\"{col}\" IS NOT NULL AND \"{col}\"::text NOT IN ('', '{{}}', '[]'))" for col in changed
-                )
-                out.append((phase, table, f'UPDATE "{table}" SET ' + ", ".join(sets) + f" WHERE {where}"))
+            exprs, where = phase_sets(table, phase, types, unique)
+            if exprs:
+                sets = ", ".join(f'"{col}" = {expr}' for col, expr in exprs.items())
+                out.append((phase, table, f'UPDATE "{table}" SET {sets} WHERE {where}'))
     return sorted(out, key=lambda x: x[0])
+
+
+def _unique_indexes(cur, table: str) -> List[Tuple[str, Optional[str], List[str]]]:
+    """[(определение, условие, ключи)] уникальных индексов таблицы (и PK, и constraints)."""
+    cur.execute(
+        """
+        SELECT pg_get_indexdef(i.indexrelid), pg_get_expr(i.indpred, i.indrelid, true),
+               array(SELECT pg_get_indexdef(i.indexrelid, k, true) FROM generate_series(1, i.indnkeyatts) k)
+        FROM pg_index i JOIN pg_class t ON t.oid = i.indrelid JOIN pg_namespace n ON n.oid = t.relnamespace
+        WHERE i.indisunique AND n.nspname = 'public' AND t.relname = %s
+        """,
+        [table],
+    )
+    return cur.fetchall()
+
+
+def _touched(cols, indexdef: str) -> List[str]:
+    return [c for c in cols if re.search(rf'(?<![\w"]){re.escape(c)}(?!\w)|"{re.escape(c)}"', indexdef)]
+
+
+def unique_columns(cur) -> UniqueCols:
+    """Заменяемые столбцы, входящие в уникальные индексы (с ограничением длины)."""
+    cur.execute(
+        "SELECT table_name, column_name, character_maximum_length FROM information_schema.columns "
+        "WHERE table_schema = 'public'"
+    )
+    maxlen = {(t, c): n for t, c, n in cur.fetchall()}
+    out: UniqueCols = {}
+    for table, cols in SPEC.items():
+        if table in TRUNCATE:
+            continue
+        changed = [c for c, rule in cols.items() if rule != "keep"]
+        for indexdef, _, _ in _unique_indexes(cur, table):
+            for col in _touched(changed, indexdef):
+                out[(table, col)] = maxlen.get((table, col))
+    return out
+
+
+def reserve_unique_values(cur, unique: UniqueCols) -> int:
+    """
+    Исходные значения уникальных столбцов -> anon.taken: генератор замен их пропускает. Иначе замена
+    (MAC 02:00:.., серийник SN000123, сеть 10.x) может совпасть с ещё не заменённым значением другой строки,
+    и UPDATE упадёт посередине, хотя в итоге значения различались бы.
+    """
+    for (table, col), _ in unique.items():
+        rule, c = SPEC[table][col], f'"{col}"'
+        nonempty = f"{c} IS NOT NULL AND btrim({c}::text) <> ''"
+        if rule == "mac":
+            pairs = [("'mac'", f"upper(replace(btrim({c}), '-', ':'))")]
+        elif rule.startswith("map:"):
+            pairs = [(f"'{rule[4:]}'", f"btrim({c}::text)")]
+        elif rule in ("ip", "cidr"):
+            host = f"split_part(btrim({c}::text), '/', 1)"
+            pairs = [
+                ("'net16'", f"split_part({host}, '.', 1) || '.' || split_part({host}, '.', 2)"),
+                ("'ipother'", host),
+            ]
+        else:
+            continue  # без справочника: совпадения ловит split_unique_conflicts
+        for kind, value in pairs:
+            cur.execute(
+                f'INSERT INTO anon.taken SELECT DISTINCT {kind}, anon.up({value}) FROM "{table}" WHERE {nonempty} '
+                "ON CONFLICT DO NOTHING"
+            )
+    cur.execute("SELECT count(*) FROM anon.taken")
+    return cur.fetchone()[0]
+
+
+def split_unique_conflicts(
+    cur, table: str, phase: int, types: Dict[Tuple[str, str], str], unique: Optional[UniqueCols] = None
+) -> List[str]:
+    """
+    Перед UPDATE таблицы: для каждого её уникального индекса считаем будущие значения и ищем
+      - совпадения после замены: нормализация склеивает «aa:bb:..» и «AA:BB:..» двух активных принтеров
+        (на проде так упал unique_active_mac);
+      - совпадения замены с ещё не заменённым значением другой строки (UPDATE падает посередине).
+    Такие значения разводим: у справочников (mac, map:) — своя замена для этого написания (anon.split, во всех
+    таблицах одинаковая), у остальных текстовых — суффикс « #n» (anon.fix). Возвращает «таблица.столбец» на
+    каждое разведённое значение. Неразводимый конфликт (inet) — ValueError до UPDATE.
+    """
+    exprs, where = phase_sets(table, phase, types, unique)
+    if not exprs:
+        return []
+    columns = sorted(c for t, c in types if t == table)
+    resolved = []
+    for indexdef, pred, keys in _unique_indexes(cur, table):
+        touched = _touched(exprs, indexdef)
+        if not touched:
+            continue
+        # строки с будущими значениями под теми же именами столбцов: ключи и условие индекса считаются как есть
+        new_cols = ", ".join(
+            (f'CASE WHEN {where} THEN {exprs[c]} ELSE "{c}" END' if c in touched else f'"{c}"') + f' AS "{c}"'
+            for c in columns
+        )
+        raw_cols = ", ".join(f'"{c}"::text AS "_raw_{c}"' for c in touched)
+        new_rows = f'(SELECT {new_cols}, {raw_cols}, ctid AS _ctid FROM "{table}") n'
+        key_sql = ", ".join(keys)
+        key_text = f"concat_ws(chr(1), {key_sql})"
+        all_keys = f"num_nonnulls({key_sql}) = {len(keys)}"  # NULL в ключе уникальность не нарушает
+        cond = pred or "true"
+        raw_names = ", ".join(f'"_raw_{c}"' for c in touched)
+        raw_aggs = ", ".join(f'array_agg(DISTINCT "_raw_{c}")' for c in touched)
+        a_raws = ", ".join(f'a."_raw_{c}"' for c in touched)
+        for _ in range(5):
+            # 1) совпадения в итоге: все исходные написания группы, кроме первого
+            cur.execute(f"SELECT {raw_aggs} FROM {new_rows} " f"WHERE {cond} GROUP BY {key_sql} HAVING count(*) > 1")
+            todo = []
+            for raws in cur.fetchall():
+                for col, values in zip(touched, raws):
+                    values = sorted(v for v in values if v is not None)
+                    if len(values) > 1:
+                        todo += [(col, v) for v in values[1:]]
+                        break
+                else:
+                    todo.append((touched[0], None))
+            # 2) замена совпала с исходным значением другой, ещё не заменённой строки
+            cur.execute(
+                f"SELECT {a_raws} FROM (SELECT {key_text} AS k, _ctid, {raw_names} FROM {new_rows} "
+                f"WHERE {cond} AND {all_keys}) a "
+                f'JOIN (SELECT {key_text} AS k, ctid AS _ctid FROM "{table}" WHERE {cond} AND {all_keys} AND ({where})) b '
+                "ON a.k = b.k AND a._ctid <> b._ctid"
+            )
+            for raws in cur.fetchall():
+                changed = [(c, v) for c, v in zip(touched, raws) if v not in (None, "")]
+                todo.append(changed[0] if changed else (touched[0], None))
+            if not todo:
+                break
+            for col, raw in dict.fromkeys(todo):
+                rule = SPEC[table][col]
+                kind = _split_kind(rule)
+                if raw is not None and kind:
+                    cur.execute("INSERT INTO anon.split VALUES (%s, %s) ON CONFLICT DO NOTHING", [kind, raw])
+                elif raw is not None and unique and (table, col) in unique and _dedup_ok(rule, types[(table, col)]):
+                    cur.execute(
+                        "INSERT INTO anon.fix SELECT %s, %s, %s, coalesce(max(n), 0) + 1 FROM anon.fix "
+                        "WHERE tbl = %s AND col = %s ON CONFLICT (tbl, col, raw) DO UPDATE SET n = excluded.n",
+                        [table, col, raw, table, col],
+                    )
+                else:
+                    raise ValueError(
+                        f"{table}: после замены совпадут значения уникального индекса ({indexdef}), "
+                        f"столбец {col} развести нельзя. Измените правило в access/anonymize.SPEC."
+                    )
+                resolved.append(f"{table}.{col}")
+        else:
+            raise ValueError(f"{table}: не удалось развести совпадения уникального индекса ({indexdef}) за 5 попыток")
+    return resolved
 
 
 # ──────────────────────────────────────────────────────────────────────────────

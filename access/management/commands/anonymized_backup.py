@@ -199,12 +199,21 @@ class Command(BaseCommand):
                 for table in anonymize.TRUNCATE:
                     cur.execute(f'TRUNCATE "{table}" CASCADE')
                 types = anonymize.column_types(cur)
+                unique = anonymize.unique_columns(cur)
+                reserved = anonymize.reserve_unique_values(cur, unique)
+                self.say(f"Уникальных заменяемых столбцов {len(unique)}, исходных значений в резерве {reserved}")
                 known_ready = False
-                for phase, table, sql in anonymize.build_updates(types):
+                for phase, table, sql in anonymize.build_updates(types, unique):
                     if phase == 2 and not known_ready:
                         cur.execute(anonymize.KNOWN_SQL)
                         known_ready = True
                     t = time.monotonic()
+                    try:
+                        split = anonymize.split_unique_conflicts(cur, table, phase, types, unique)
+                    except ValueError as e:
+                        raise CommandError(str(e))
+                    for where, n in Counter(split).items():
+                        self.say(f"  {where}: {n} совпадающих значений разведено, чтобы не нарушить уникальность")
                     cur.execute(sql)
                     self.say(
                         f"  {'замена' if phase == 1 else 'текст '} {table}: {cur.rowcount} строк, {time.monotonic() - t:.1f} с"
