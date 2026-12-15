@@ -145,6 +145,7 @@
 import { ref, reactive, computed, watch, onMounted } from 'vue'
 import { useToast } from '../../composables/useToast'
 import { useUrlFilters } from '../../composables/useUrlFilters'
+import { fetchWithParams } from '../../utils/api'
 import ContractDeviceTable from './ContractDeviceTable.vue'
 import ContractDeviceModal from './ContractDeviceModal.vue'
 import Pagination from '../common/Pagination.vue'
@@ -428,11 +429,7 @@ async function loadFilterData() {
       }
     })
 
-    const url = params.toString()
-      ? `/contracts/api/filters/?${params.toString()}`
-      : '/contracts/api/filters/'
-
-    const response = await fetch(url)
+    const response = await fetchWithParams('/contracts/api/filters/', params)
     const data = await response.json()
     filterData.value = data
   } catch (error) {
@@ -454,7 +451,7 @@ async function loadDevices() {
       }
     })
 
-    const response = await fetch(`/contracts/api/devices/?${params.toString()}`)
+    const response = await fetchWithParams('/contracts/api/devices/', params)
     const data = await response.json()
 
     devices.value = data.devices || []

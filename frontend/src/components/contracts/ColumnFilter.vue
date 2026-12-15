@@ -249,10 +249,16 @@ const visibleSuggestionValues = computed(() =>
   filteredSuggestions.value.filter(i => i.visible).map(i => i.value)
 )
 
-const visibleCount = computed(() => visibleSuggestionValues.value.length)
+const visibleCount = computed(() => selectableValues.value.length)
+
+// "(Пустые)" — такая же строка списка: "(Выделить все)" отмечает и её, как в Excel
+const showEmptyOption = computed(() => props.ops && props.dataType === 'text' && !listQuery.value)
+const selectableValues = computed(() =>
+  showEmptyOption.value ? [EMPTY_SENTINEL, ...visibleSuggestionValues.value] : visibleSuggestionValues.value
+)
 
 const allVisibleSelected = computed(() => {
-  const visible = visibleSuggestionValues.value
+  const visible = selectableValues.value
   if (!visible.length) return false
   const selected = new Set(selectedValues.value)
   return visible.every(v => selected.has(v))
@@ -260,11 +266,11 @@ const allVisibleSelected = computed(() => {
 
 const someVisibleSelected = computed(() => {
   const selected = new Set(selectedValues.value)
-  return visibleSuggestionValues.value.some(v => selected.has(v))
+  return selectableValues.value.some(v => selected.has(v))
 })
 
 function toggleSelectAll() {
-  const visible = visibleSuggestionValues.value
+  const visible = selectableValues.value
   if (allVisibleSelected.value) {
     const visibleSet = new Set(visible)
     selectedValues.value = selectedValues.value.filter(v => !visibleSet.has(v))
@@ -374,10 +380,37 @@ function positionMenu() {
   }
 }
 
+// Сжимаем выбор галочками, чтобы список в URL не разрастался:
+// выбрано всё -> фильтра нет; выбрано больше половины -> "кроме" оставшихся.
+// Только для колонок с условиями: там пустые значения выбираются явно через "(Пустые)",
+// поэтому "все значения" и "кроме оставшихся" дают ровно тот же набор строк.
+function compactSelection(selected, exclude) {
+  if (!props.ops) return { values: selected, exclude }
+
+  const norm = v => (v === null || v === undefined || String(v) === '' ? EMPTY_SENTINEL : String(v))
+  const universe = new Set((props.suggestions || []).map(norm))
+  if (props.dataType === 'text') universe.add(EMPTY_SENTINEL)
+
+  const selectedSet = new Set(selected.map(norm))
+  const inUniverse = [...universe].filter(v => selectedSet.has(v))
+  const rest = [...universe].filter(v => !selectedSet.has(v))
+
+  if (!exclude && rest.length === 0) return { values: [], exclude: false }
+  if (inUniverse.length > universe.size / 2 && rest.length > 0) {
+    return { values: rest, exclude: !exclude }
+  }
+  return { values: selected, exclude }
+}
+
 function applyFilter() {
   // Выбор чекбоксами — точное совпадение по списку (как в Excel)
   if (selectedValues.value.length > 0) {
-    emit('filter', props.columnKey, selectedValues.value.join('||'), true, excludeMode.value ? 'nin' : '')
+    const { values, exclude } = compactSelection(selectedValues.value, excludeMode.value)
+    if (values.length === 0) {
+      clearFilter()
+      return
+    }
+    emit('filter', props.columnKey, values.join('||'), true, exclude ? 'nin' : '')
     isOpen.value = false
     return
   }

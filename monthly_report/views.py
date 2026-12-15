@@ -20,6 +20,7 @@ from django.shortcuts import get_object_or_404, redirect, render
 from django.utils import timezone
 from django.utils.translation import gettext as _
 from django.views.decorators.http import require_http_methods, require_POST
+from printer_inventory.filter_params import filter_params
 from django.views.generic import ListView
 
 from .forms import ContractDeviceMismatchError, ExcelUploadForm, UnknownOrganizationsError
@@ -1797,6 +1798,7 @@ def api_month_detail(request, year, month):
     """
     API endpoint для получения данных месяца (для Vue.js компонента)
     """
+    params = filter_params(request)
     from datetime import date
 
     from django.core.paginator import Paginator
@@ -1823,7 +1825,7 @@ def api_month_detail(request, year, month):
     qs = MonthlyReport.objects.filter(month__year=year, month__month=month)
 
     # Общий поиск
-    q = request.GET.get("q", "").strip()
+    q = params.get("q", "").strip()
     if q:
         qs = qs.filter(
             Q(organization__icontains=q)
@@ -1853,11 +1855,11 @@ def api_month_detail(request, year, month):
     qs_before_column_filters = qs
 
     for param_key, field_name in filter_fields.items():
-        qs = _apply_text_filter(qs, request.GET, param_key, field_name)
+        qs = _apply_text_filter(qs, params, param_key, field_name)
 
     # Числовые фильтры
-    qs = _apply_numeric_filter(qs, request.GET, "num", "order_number")
-    qs = _apply_numeric_filter(qs, request.GET, "total", "total_prints")
+    qs = _apply_numeric_filter(qs, params, "num", "order_number")
+    qs = _apply_numeric_filter(qs, params, "total", "total_prints")
 
     # Сортировка
     sort_map = {
@@ -1875,7 +1877,7 @@ def api_month_detail(request, year, month):
         "num": "order_number",
     }
 
-    sort_param = request.GET.get("sort", "num")
+    sort_param = params.get("sort", "num")
     if sort_param.startswith("-"):
         sort_field = sort_param[1:]
         descending = True
@@ -1890,7 +1892,7 @@ def api_month_detail(request, year, month):
         qs = qs.order_by("order_number")
 
     # Фильтр по аномалиям (если запрошен)
-    show_anomalies = request.GET.get("show_anomalies") == "true"
+    show_anomalies = params.get("show_anomalies") == "true"
     if show_anomalies:
         # Получаем все серийные номера для расчета среднего
         all_reports = list(qs)
@@ -1904,7 +1906,7 @@ def api_month_detail(request, year, month):
     base_qs_for_choices = qs
 
     # Сохраняем флаг фильтра незаполненных (будет применен после вычисления allowed полей)
-    show_unfilled = request.GET.get("show_unfilled") == "true"
+    show_unfilled = params.get("show_unfilled") == "true"
 
     # Получаем дубли до пагинации
     duplicate_groups = _get_duplicate_groups(month_date)
@@ -2079,8 +2081,8 @@ def api_month_detail(request, year, month):
         )
 
     # Обработка пагинации и choices
-    per_page = request.GET.get("per_page", "100")
-    page_num = request.GET.get("page", "1")
+    per_page = params.get("per_page", "100")
+    page_num = params.get("page", "1")
 
     try:
         per_page = int(per_page) if per_page != "all" else 10000
@@ -2121,11 +2123,11 @@ def api_month_detail(request, year, month):
         cqs = qs_before_column_filters
         for pk, fn in filter_fields.items():
             if pk != exclude_param:
-                cqs = _apply_text_filter(cqs, request.GET, pk, fn)
+                cqs = _apply_text_filter(cqs, params, pk, fn)
         if exclude_param != "num":
-            cqs = _apply_numeric_filter(cqs, request.GET, "num", "order_number")
+            cqs = _apply_numeric_filter(cqs, params, "num", "order_number")
         if exclude_param != "total":
-            cqs = _apply_numeric_filter(cqs, request.GET, "total", "total_prints")
+            cqs = _apply_numeric_filter(cqs, params, "total", "total_prints")
         return cqs
 
     choices = {

@@ -134,6 +134,28 @@ export const dashboardApi = {
 // Экспорт fetchApi для прямого использования в компонентах
 export { fetchApi }
 
+// Списки с колонными фильтрами: обычно GET (запрос читается в логах), но набор из сотен
+// значений шлём POST-телом — строку запроса длиннее ~8 КБ режет nginx, ~16 КБ daphne.
+// Бэкенд берёт параметры через printer_inventory/filter_params.py.
+const MAX_GET_URL_LENGTH = 2000
+
+export function fetchWithParams(url, params) {
+  const query = params.toString()
+  const fullUrl = query ? `${url}?${query}` : url
+  if (fullUrl.length <= MAX_GET_URL_LENGTH) {
+    return fetch(fullUrl)
+  }
+  return fetch(url, {
+    method: 'POST',
+    headers: {
+      'X-CSRFToken': getCsrfToken(),
+      'X-Requested-With': 'XMLHttpRequest',
+      'Content-Type': 'application/x-www-form-urlencoded;charset=UTF-8'
+    },
+    body: query
+  })
+}
+
 export default {
   printersApi,
   contractsApi,
