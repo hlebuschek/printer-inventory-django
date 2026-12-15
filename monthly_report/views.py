@@ -4,6 +4,7 @@ import calendar
 import json
 import logging
 import re
+import time
 from datetime import date, datetime
 
 from asgiref.sync import async_to_sync
@@ -1034,17 +1035,37 @@ def export_month_excel(request, year: int, month: int):
 
 
 # Версия в префиксе: при изменении состава метрик старые записи кэша просто перестают читаться
-MONTH_METRICS_CACHE_PREFIX = "month_metrics_v2"
+MONTH_METRICS_CACHE_PREFIX = "month_metrics_v3"
+# Открытый месяц меняется постоянно (автоопрос, правки) - держим недолго, закрытый - сутки.
+# Любое изменение месяца всё равно сбрасывает кэш через версию (invalidate_month_metrics_cache).
+MONTH_METRICS_TTL_OPEN = 60 * 60
+MONTH_METRICS_TTL_CLOSED = 60 * 60 * 24
+
+_A4_FIELDS = {"a4_bw_start", "a4_bw_end", "a4_color_start", "a4_color_end"}
+_A3_FIELDS = {"a3_bw_start", "a3_bw_end", "a3_color_start", "a3_color_end"}
 
 
-def _calculate_month_metrics(month_dt, allowed_by_perm):
+def _month_metrics_version_key(month_dt):
+    return f"{MONTH_METRICS_CACHE_PREFIX}:ver:{month_dt.year}-{month_dt.month:02d}"
+
+
+def _month_metrics_cache_key(month_dt, allowed_by_perm):
+    # Версия месяца в ключе: сброс кэша = смена версии, независимо от того, с какими наборами прав
+    # метрики были закэшированы (раньше чистились только 4 «типовых» набора).
+    version = cache.get(_month_metrics_version_key(month_dt)) or 0
+    perm_key = "_".join(sorted(allowed_by_perm))
+    return f"{MONTH_METRICS_CACHE_PREFIX}:{month_dt.year}-{month_dt.month:02d}:{version}:{perm_key}"
+
+
+def _calculate_month_metrics(month_dt, allowed_by_perm, timeout=MONTH_METRICS_TTL_OPEN):
     """
     Вычисляет метрики месяца (процент заполненности и количество пользователей).
-    Результат кэшируется в Redis.
+    Результат кэшируется в Redis на timeout секунд.
 
     Args:
         month_dt: Дата месяца (date object)
         allowed_by_perm: Set разрешенных полей по правам пользователя
+        timeout: TTL кэша (MONTH_METRICS_TTL_OPEN / MONTH_METRICS_TTL_CLOSED)
 
     Returns:
         dict: {
@@ -1055,10 +1076,8 @@ def _calculate_month_metrics(month_dt, allowed_by_perm):
             'auto_fill_plus_unchanged_percentage': float,  # Фактически + записи без изменений счётчика за месяц
         }
     """
-    # Генерируем уникальный ключ кэша на основе месяца и прав пользователя
-    # Права нужны потому что процент заполненности зависит от того какие поля может редактировать пользователь
-    perm_key = "_".join(sorted(allowed_by_perm))
-    cache_key = f"{MONTH_METRICS_CACHE_PREFIX}:{month_dt.year}-{month_dt.month:02d}:{perm_key}"
+    # Права нужны в ключе потому что процент заполненности зависит от того какие поля может редактировать пользователь
+    cache_key = _month_metrics_cache_key(month_dt, allowed_by_perm)
 
     # Пытаемся получить из кэша
     cached = cache.get(cache_key)
@@ -1074,120 +1093,97 @@ def _calculate_month_metrics(month_dt, allowed_by_perm):
     auto_fill_actual_percentage = None
     auto_fill_plus_unchanged_percentage = None
 
-    month_reports = MonthlyReport.objects.filter(month=month_dt)
-    records_count = month_reports.count()
+    # Только нужные поля: полные строки отчёта тянуть в разы дольше
+    end_fields = [f for f in COUNTER_FIELDS if f.endswith("_end")]
+    month_reports = (
+        MonthlyReport.objects.filter(month=month_dt)
+        .order_by()
+        .values("id", "equipment_model", "device_ip", *COUNTER_FIELDS, *(f"{f}_manual" for f in end_fields))
+    )
 
-    if records_count > 0:
-        duplicate_groups = _get_duplicate_groups(month_dt)
+    total_records = 0
+    filled_records = 0
 
-        total_records = 0
-        filled_records = 0
+    # Метрики автозаполнения
+    records_with_ip = 0  # Записи у которых есть device_ip (могут быть заполнены автоматически)
+    records_auto_filled = 0  # Записи которые были заполнены автоматически и не изменены вручную
+    records_unchanged = 0  # Не автозаполненные записи, у которых конечные счётчики равны начальным
+
+    # Позиция строки в группе дублей: report_id -> 0 (A4) / 1+ (A3)
+    dup_position = {
+        report_id: position
+        for positions in _get_duplicate_groups(month_dt).values()
+        for report_id, position in positions
+    }
+    spec_fields_cache = {}  # equipment_model -> разрешённые спецификацией поля
+
+    for report in month_reports:
+        # Вычисляем разрешенные поля для этого отчета
+        # 1. Ограничения по дублям
+        # Логика: первая позиция = A4 формат, вторая позиция = A3 формат
+        position = dup_position.get(report["id"])
+        if position is None:
+            allowed_by_dup = COUNTER_FIELDS  # Не дубль - разрешены все поля
+        elif position == 0:
+            allowed_by_dup = _A4_FIELDS
+        else:
+            allowed_by_dup = _A3_FIELDS
+
+        # 2. Ограничения по модели устройства
+        model_name = report["equipment_model"]
+        if model_name not in spec_fields_cache:
+            spec_fields_cache[model_name] = allowed_counter_fields(get_spec_for_model_name(model_name))
+        allowed_by_spec = spec_fields_cache[model_name]
+
+        # 3. Итоговые разрешения = пересечение всех ограничений
+        allowed_final = allowed_by_perm & allowed_by_dup
+        # Применяем ограничения по спецификации только если они установлены
+        if allowed_by_spec:
+            allowed_final &= allowed_by_spec
+
+        # Получаем разрешенные end поля
+        allowed_end_fields = {f for f in allowed_final if f.endswith("_end")}
+
+        # Проверяем есть ли незаполненные среди разрешенных
+        total_records += 1
+        if not any(report[field] == 0 for field in allowed_end_fields):
+            filled_records += 1
 
         # Метрики автозаполнения
-        records_with_ip = 0  # Записи у которых есть device_ip (могут быть заполнены автоматически)
-        records_auto_filled = 0  # Записи которые были заполнены автоматически и не изменены вручную
-        records_unchanged = 0  # Не автозаполненные записи, у которых конечные счётчики равны начальным
+        # 1. Потенциальное автозаполнение - есть ли device_ip
+        has_device_ip = bool(report["device_ip"])
+        if has_device_ip:
+            records_with_ip += 1
 
-        for report in month_reports:
-            # Определяем позицию в группе дублей
-            is_dup = False
-            dup_position = 0
-            for (serial, inv), positions in duplicate_groups.items():
-                for report_id, position in positions:
-                    if report_id == report.id:
-                        is_dup = True
-                        dup_position = position
-                        break
-                if is_dup:
-                    break
+        # 2. Фактическое автозаполнение - заполнено автоматически и не изменено вручную, и поля не нулевые
+        # ВАЖНО: проверяем только среди записей с device_ip (потенциал)
+        if (
+            has_device_ip
+            and allowed_end_fields
+            and not any(report[f"{field}_manual"] for field in allowed_end_fields)
+            and any(report[field] > 0 for field in allowed_end_fields)
+        ):
+            records_auto_filled += 1
+            continue
 
-            # Вычисляем разрешенные поля для этого отчета
-            # 1. Ограничения по дублям
-            # Логика: первая позиция = A4 формат, вторая позиция = A3 формат
-            if is_dup:
-                if dup_position == 0:
-                    # Первая позиция в группе дублей = A4 формат
-                    allowed_by_dup = {"a4_bw_start", "a4_bw_end", "a4_color_start", "a4_color_end"}
-                else:
-                    # Вторая позиция в группе дублей = A3 формат
-                    allowed_by_dup = {"a3_bw_start", "a3_bw_end", "a3_color_start", "a3_color_end"}
-            else:
-                # Не дубль - разрешены все поля
-                allowed_by_dup = COUNTER_FIELDS
+        # 3. Без изменений за месяц (склад/простой): конечные счётчики заполнены и все равны начальным
+        # (нулевая пара 0=0, например цвет у ч/б аппарата без спецификации, не мешает).
+        # Неважно, внесены они вручную или автоматически - ручной работы по такой позиции почти нет.
+        if (
+            allowed_end_fields
+            and any(report[field] > 0 for field in allowed_end_fields)
+            and all(report[field] == report[field[: -len("_end")] + "_start"] for field in allowed_end_fields)
+        ):
+            records_unchanged += 1
 
-            # 2. Ограничения по модели устройства
-            spec = get_spec_for_model_name(report.equipment_model)
-            allowed_by_spec = allowed_counter_fields(spec)
-
-            # 3. Итоговые разрешения = пересечение всех ограничений
-            allowed_final = allowed_by_perm & allowed_by_dup
-            # Применяем ограничения по спецификации только если они установлены
-            if allowed_by_spec:
-                allowed_final &= allowed_by_spec
-
-            # Получаем разрешенные end поля
-            allowed_end_fields = {f for f in allowed_final if f.endswith("_end")}
-
-            # Проверяем есть ли незаполненные среди разрешенных
-            has_unfilled = False
-            for field in allowed_end_fields:
-                if getattr(report, field, 0) == 0:
-                    has_unfilled = True
-                    break
-
-            total_records += 1
-            if not has_unfilled:
-                filled_records += 1
-
-            # Метрики автозаполнения
-            # 1. Потенциальное автозаполнение - есть ли device_ip
-            has_device_ip = bool(report.device_ip)
-            if has_device_ip:
-                records_with_ip += 1
-
-            # 2. Фактическое автозаполнение - заполнено автоматически и не изменено вручную
-            # ВАЖНО: проверяем только среди записей с device_ip (потенциал)
-            if has_device_ip and allowed_end_fields:
-                all_auto = True
-                for field in allowed_end_fields:
-                    manual_field = f"{field}_manual"
-                    if getattr(report, manual_field, False):
-                        all_auto = False
-                        break
-
-                # Также проверяем что поля заполнены (не нулевые)
-                if all_auto:
-                    has_values = False
-                    for field in allowed_end_fields:
-                        if getattr(report, field, 0) > 0:
-                            has_values = True
-                            break
-
-                    if has_values:
-                        records_auto_filled += 1
-                        continue
-
-            # 3. Без изменений за месяц (склад/простой): конечные счётчики заполнены и все равны начальным
-            # (нулевая пара 0=0, например цвет у ч/б аппарата без спецификации, не мешает).
-            # Неважно, внесены они вручную или автоматически - ручной работы по такой позиции почти нет.
-            if (
-                allowed_end_fields
-                and any(getattr(report, field, 0) > 0 for field in allowed_end_fields)
-                and all(
-                    getattr(report, field, 0) == getattr(report, field[: -len("_end")] + "_start", 0)
-                    for field in allowed_end_fields
-                )
-            ):
-                records_unchanged += 1
-
-        # Рассчитываем процент заполненности
-        if total_records > 0:
-            completion_percentage = round((filled_records / total_records) * 100, 1)
-            auto_fill_potential_percentage = round((records_with_ip / total_records) * 100, 1)
-            auto_fill_actual_percentage = round((records_auto_filled / total_records) * 100, 1)
-            auto_fill_plus_unchanged_percentage = round(
-                ((records_auto_filled + records_unchanged) / total_records) * 100, 1
-            )
+    # Рассчитываем процент заполненности
+    if total_records > 0:
+        completion_percentage = round((filled_records / total_records) * 100, 1)
+        auto_fill_potential_percentage = round((records_with_ip / total_records) * 100, 1)
+        auto_fill_actual_percentage = round((records_auto_filled / total_records) * 100, 1)
+        auto_fill_plus_unchanged_percentage = round(
+            ((records_auto_filled + records_unchanged) / total_records) * 100, 1
+        )
 
     # Расчет количества уникальных пользователей
     unique_users_count = (
@@ -1202,47 +1198,22 @@ def _calculate_month_metrics(month_dt, allowed_by_perm):
         "auto_fill_plus_unchanged_percentage": auto_fill_plus_unchanged_percentage,
     }
 
-    # Кэшируем результат на 1 час (3600 секунд)
-    cache.set(cache_key, result, 3600)
+    cache.set(cache_key, result, timeout)
 
     return result
 
 
 def invalidate_month_metrics_cache(month_dt):
     """
-    Инвалидирует кэш метрик для указанного месяца.
-    Вызывается при изменении данных MonthlyReport.
+    Инвалидирует кэш метрик для указанного месяца (для всех наборов прав сразу).
+    Вызывается при изменении данных MonthlyReport (сигналы, bulk-операции).
 
     Args:
         month_dt: Дата месяца (date object)
     """
-    # Очищаем кэш для всех возможных комбинаций прав
-    # Так как мы не знаем какие комбинации прав были закэшированы, удаляем по паттерну
-    # Redis не поддерживает удаление по паттерну напрямую через django cache
-    # Но мы можем использовать version для инвалидации
-    # Для простоты просто установим короткий TTL=1 для ключей которые мы знаем
-
-    # Возможные комбинации прав (самые распространенные)
-    common_perms = [
-        set(),  # Нет прав
-        {"a4_bw_start", "a4_color_start", "a3_bw_start", "a3_color_start"},  # Только start
-        {"a4_bw_end", "a4_color_end", "a3_bw_end", "a3_color_end"},  # Только end
-        {
-            "a4_bw_start",
-            "a4_bw_end",
-            "a4_color_start",
-            "a4_color_end",
-            "a3_bw_start",
-            "a3_bw_end",
-            "a3_color_start",
-            "a3_color_end",
-        },  # Все права
-    ]
-
-    for perms in common_perms:
-        perm_key = "_".join(sorted(perms))
-        cache_key = f"{MONTH_METRICS_CACHE_PREFIX}:{month_dt.year}-{month_dt.month:02d}:{perm_key}"
-        cache.delete(cache_key)
+    # Новая версия -> старые ключи месяца больше не читаются и истекают сами.
+    # Версия живёт дольше любого ключа данных: если она всё же истечёт, ключей под версией 0 старше TTL уже нет.
+    cache.set(_month_metrics_version_key(month_dt), time.time_ns(), MONTH_METRICS_TTL_CLOSED + 3600)
 
     logger.debug(f"Invalidated month metrics cache for {month_dt}")
 
@@ -1285,16 +1256,21 @@ def api_months_list(request):
         allowed_by_perm |= {"a4_bw_end", "a4_color_end", "a3_bw_end", "a3_color_end"}
 
     # Предварительно вычисляем наборы inventory_number для каждого месяца (для diff)
-    # Используем inventory_number как ключ идентификации позиции
-    month_inv_numbers = {}
-    month_ip_numbers = {}  # inventory_number'ы с device_ip
-    for rec in months_data:
-        mdt = month_key(rec["month_trunc"])
-        reports_qs = MonthlyReport.objects.filter(month=mdt)
-        month_inv_numbers[mdt] = set(reports_qs.values_list("inventory_number", flat=True))
-        month_ip_numbers[mdt] = set(
-            reports_qs.exclude(device_ip__isnull=True).exclude(device_ip="").values_list("inventory_number", flat=True)
-        )
+    # Используем inventory_number как ключ идентификации позиции. Один запрос на все месяцы.
+    # Как в api_month_diff: на inventory_number берётся последняя строка в порядке Meta.ordering
+    # (повторяющиеся номера вроде «отсутствует» иначе дают расхождение карточки с окном сравнения).
+    month_inv_has_ip = {month_key(rec["month_trunc"]): {} for rec in months_data}
+    for mdt, inv, ip in MonthlyReport.objects.order_by("month", "order_number").values_list(
+        "month", "inventory_number", "device_ip"
+    ):
+        mdt = month_key(mdt).replace(day=1)
+        if mdt in month_inv_has_ip:
+            month_inv_has_ip[mdt][inv] = bool(ip)
+    month_inv_numbers = {mdt: set(inv_map) for mdt, inv_map in month_inv_has_ip.items()}
+    # inventory_number'ы с device_ip
+    month_ip_numbers = {
+        mdt: {inv for inv, has_ip in inv_map.items() if has_ip} for mdt, inv_map in month_inv_has_ip.items()
+    }
 
     # Сортируем месяцы по дате для определения предыдущего месяца
     sorted_month_keys = sorted(month_inv_numbers.keys())
@@ -1328,8 +1304,13 @@ def api_months_list(request):
         }
         month_name = month_names_ru.get(month_name, month_name)
 
-        # Получаем метрики из кэша или вычисляем
-        metrics = _calculate_month_metrics(month_dt, allowed_by_perm)
+        # Получаем метрики из кэша или вычисляем (закрытый месяц почти не меняется - кэш дольше)
+        is_editable = bool(mc and mc.edit_until and now < mc.edit_until)
+        metrics = _calculate_month_metrics(
+            month_dt,
+            allowed_by_perm,
+            timeout=MONTH_METRICS_TTL_OPEN if is_editable else MONTH_METRICS_TTL_CLOSED,
+        )
         completion_percentage = metrics["completion_percentage"]
         unique_users_count = metrics["unique_users_count"]
         auto_fill_potential_percentage = metrics.get("auto_fill_potential_percentage")
@@ -1341,7 +1322,7 @@ def api_months_list(request):
             "month_number": month_dt.month,
             "month_name": month_name,
             "count": rec["count"],
-            "is_editable": bool(mc and mc.edit_until and now < mc.edit_until),
+            "is_editable": is_editable,
             "is_published": is_published,
             "edit_until": timezone.localtime(mc.edit_until).strftime("%d.%m %H:%M") if (mc and mc.edit_until) else None,
             "completion_percentage": completion_percentage,
