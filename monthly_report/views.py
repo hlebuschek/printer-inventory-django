@@ -1033,6 +1033,10 @@ def export_month_excel(request, year: int, month: int):
         return JsonResponse({"ok": False, "error": str(e)}, status=500)
 
 
+# Версия в префиксе: при изменении состава метрик старые записи кэша просто перестают читаться
+MONTH_METRICS_CACHE_PREFIX = "month_metrics_v2"
+
+
 def _calculate_month_metrics(month_dt, allowed_by_perm):
     """
     Вычисляет метрики месяца (процент заполненности и количество пользователей).
@@ -1048,12 +1052,13 @@ def _calculate_month_metrics(month_dt, allowed_by_perm):
             'unique_users_count': int,       # Количество пользователей редактировавших отчет
             'auto_fill_potential_percentage': float,  # Процент записей которые могут быть заполнены автоматически
             'auto_fill_actual_percentage': float,     # Процент записей которые были заполнены автоматически и не изменены
+            'auto_fill_plus_unchanged_percentage': float,  # Фактически + записи без изменений счётчика за месяц
         }
     """
     # Генерируем уникальный ключ кэша на основе месяца и прав пользователя
     # Права нужны потому что процент заполненности зависит от того какие поля может редактировать пользователь
     perm_key = "_".join(sorted(allowed_by_perm))
-    cache_key = f"month_metrics:{month_dt.year}-{month_dt.month:02d}:{perm_key}"
+    cache_key = f"{MONTH_METRICS_CACHE_PREFIX}:{month_dt.year}-{month_dt.month:02d}:{perm_key}"
 
     # Пытаемся получить из кэша
     cached = cache.get(cache_key)
@@ -1067,6 +1072,7 @@ def _calculate_month_metrics(month_dt, allowed_by_perm):
     completion_percentage = None
     auto_fill_potential_percentage = None
     auto_fill_actual_percentage = None
+    auto_fill_plus_unchanged_percentage = None
 
     month_reports = MonthlyReport.objects.filter(month=month_dt)
     records_count = month_reports.count()
@@ -1080,6 +1086,7 @@ def _calculate_month_metrics(month_dt, allowed_by_perm):
         # Метрики автозаполнения
         records_with_ip = 0  # Записи у которых есть device_ip (могут быть заполнены автоматически)
         records_auto_filled = 0  # Записи которые были заполнены автоматически и не изменены вручную
+        records_unchanged = 0  # Не автозаполненные записи, у которых конечные счётчики равны начальным
 
         for report in month_reports:
             # Определяем позицию в группе дублей
@@ -1158,12 +1165,29 @@ def _calculate_month_metrics(month_dt, allowed_by_perm):
 
                     if has_values:
                         records_auto_filled += 1
+                        continue
+
+            # 3. Без изменений за месяц (склад/простой): конечные счётчики заполнены и все равны начальным
+            # (нулевая пара 0=0, например цвет у ч/б аппарата без спецификации, не мешает).
+            # Неважно, внесены они вручную или автоматически - ручной работы по такой позиции почти нет.
+            if (
+                allowed_end_fields
+                and any(getattr(report, field, 0) > 0 for field in allowed_end_fields)
+                and all(
+                    getattr(report, field, 0) == getattr(report, field[: -len("_end")] + "_start", 0)
+                    for field in allowed_end_fields
+                )
+            ):
+                records_unchanged += 1
 
         # Рассчитываем процент заполненности
         if total_records > 0:
             completion_percentage = round((filled_records / total_records) * 100, 1)
             auto_fill_potential_percentage = round((records_with_ip / total_records) * 100, 1)
             auto_fill_actual_percentage = round((records_auto_filled / total_records) * 100, 1)
+            auto_fill_plus_unchanged_percentage = round(
+                ((records_auto_filled + records_unchanged) / total_records) * 100, 1
+            )
 
     # Расчет количества уникальных пользователей
     unique_users_count = (
@@ -1175,6 +1199,7 @@ def _calculate_month_metrics(month_dt, allowed_by_perm):
         "unique_users_count": unique_users_count,
         "auto_fill_potential_percentage": auto_fill_potential_percentage,
         "auto_fill_actual_percentage": auto_fill_actual_percentage,
+        "auto_fill_plus_unchanged_percentage": auto_fill_plus_unchanged_percentage,
     }
 
     # Кэшируем результат на 1 час (3600 секунд)
@@ -1216,7 +1241,7 @@ def invalidate_month_metrics_cache(month_dt):
 
     for perms in common_perms:
         perm_key = "_".join(sorted(perms))
-        cache_key = f"month_metrics:{month_dt.year}-{month_dt.month:02d}:{perm_key}"
+        cache_key = f"{MONTH_METRICS_CACHE_PREFIX}:{month_dt.year}-{month_dt.month:02d}:{perm_key}"
         cache.delete(cache_key)
 
     logger.debug(f"Invalidated month metrics cache for {month_dt}")
@@ -1327,6 +1352,7 @@ def api_months_list(request):
         if request.user.has_perm("monthly_report.view_monthly_report_metrics"):
             month_data["auto_fill_potential_percentage"] = auto_fill_potential_percentage
             month_data["auto_fill_actual_percentage"] = auto_fill_actual_percentage
+            month_data["auto_fill_plus_unchanged_percentage"] = metrics.get("auto_fill_plus_unchanged_percentage")
 
         # Вычисляем diff с предыдущим месяцем
         idx = sorted_month_keys.index(month_dt) if month_dt in sorted_month_keys else -1
