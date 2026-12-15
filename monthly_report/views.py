@@ -33,6 +33,7 @@ from .specs import (
     get_serial_override,
     get_spec_for_model_name,
     is_auto_locked,
+    prefetch_spec_caches,
 )
 from .api_docs_decorators import (
     api_change_history_schema,
@@ -181,6 +182,29 @@ class MonthListView(LoginRequiredMixin, PermissionRequiredMixin, ListView):
         return ctx
 
 
+def _month_page_state(user, month_date):
+    """
+    Статус месяца и права пользователя для страницы месяца.
+    Отдаётся и в HTML страницы (data-initial-data), и в api_month_detail: кнопки и плашки, зависящие от них,
+    рисуются сразу, а не после загрузки таблицы (иначе таблица прыгает вниз).
+    """
+    mc = MonthControl.objects.filter(month=month_date).first()
+    return {
+        "is_editable": bool(mc and mc.edit_until and timezone.now() < mc.edit_until),
+        "edit_until": timezone.localtime(mc.edit_until).strftime("%d.%m %H:%M") if (mc and mc.edit_until) else None,
+        "auto_sync_enabled": mc.auto_sync_enabled if mc else True,
+        "is_published": mc.is_published if mc else False,
+        "permissions": {
+            "edit_counters_start": user.has_perm("monthly_report.edit_counters_start"),
+            "edit_counters_end": user.has_perm("monthly_report.edit_counters_end"),
+            "sync_from_inventory": user.has_perm("monthly_report.sync_from_inventory"),
+            "can_manage_months": user.has_perm("monthly_report.can_manage_month_visibility"),
+            "override_auto_lock": user.has_perm("monthly_report.override_auto_lock"),
+            "view_change_history": user.has_perm("monthly_report.view_change_history"),
+        },
+    }
+
+
 class MonthDetailView(LoginRequiredMixin, PermissionRequiredMixin, ListView):
     """
     Детальная страница месяца с отчетами (Vue.js компонент).
@@ -281,6 +305,8 @@ class MonthDetailView(LoginRequiredMixin, PermissionRequiredMixin, ListView):
             "year": y,
             "month": m,
             "month_str": f"{y:04d}-{m:02d}",
+            # Статус месяца и права - сразу в HTML, чтобы кнопки не появлялись после загрузки таблицы
+            "initial_data_json": json.dumps(_month_page_state(self.request.user, date(y, m, 1)), ensure_ascii=False),
         }
 
         return context
@@ -1919,26 +1945,30 @@ def api_month_detail(request, year, month):
         )
 
     # Сериализуем записи и применяем фильтр незаполненных если нужно
+    # Спецификации и исключения по серийникам - двумя запросами на месяц, а не по запросу на строку
+    prefetch_spec_caches((r.equipment_model for r in all_reports_list), (r.serial_number for r in all_reports_list))
+    # Позиция строки в группе дублей: report_id -> (ключ группы, позиция, размер группы)
+    dup_by_report = {
+        report_id: (key, position, len(positions))
+        for key, positions in duplicate_groups.items()
+        for report_id, position in positions
+    }
     reports = []
     for report in all_reports_list:
         # Определяем позицию в группе дублей
         dup_info = None
         is_dup = False
         dup_position = 0
-        for (serial, inv), positions in duplicate_groups.items():
-            for report_id, position in positions:
-                if report_id == report.id:
-                    is_dup = True
-                    dup_position = position
-                    dup_info = {
-                        "group_key": f"{serial}_{inv}",
-                        "position": position,
-                        "total_in_group": len(positions),
-                        "is_first": position == 0,
-                    }
-                    break
-            if dup_info:
-                break
+        if report.id in dup_by_report:
+            (serial, inv), position, group_size = dup_by_report[report.id]
+            is_dup = True
+            dup_position = position
+            dup_info = {
+                "group_key": f"{serial}_{inv}",
+                "position": position,
+                "total_in_group": group_size,
+                "is_first": position == 0,
+            }
 
         # Вычисляем разрешенные поля для этого отчета
         # 1. Ограничения по дублям
@@ -2112,11 +2142,6 @@ def api_month_detail(request, year, month):
         "total": sorted(set(_choices_qs("total").values_list("total_prints", flat=True).distinct())),
     }
 
-    # Проверка прав редактирования
-    now = timezone.now()
-    mc = MonthControl.objects.filter(month=month_date).first()
-    is_editable = bool(mc and mc.edit_until and now < mc.edit_until)
-
     return JsonResponse(
         {
             "ok": True,
@@ -2130,19 +2155,11 @@ def api_month_detail(request, year, month):
                 "has_previous": page_obj.has_previous(),
             },
             "choices": choices,
-            "is_editable": is_editable,
-            "edit_until": timezone.localtime(mc.edit_until).strftime("%d.%m %H:%M") if (mc and mc.edit_until) else None,
-            "auto_sync_enabled": mc.auto_sync_enabled if mc else True,
-            "is_published": mc.is_published if mc else False,
-            "permissions": {
-                "edit_counters_start": request.user.has_perm("monthly_report.edit_counters_start"),
-                "edit_counters_end": request.user.has_perm("monthly_report.edit_counters_end"),
-                "sync_from_inventory": request.user.has_perm("monthly_report.sync_from_inventory"),
-                "can_manage_months": can_manage_months,
-                "override_auto_lock": request.user.has_perm("monthly_report.override_auto_lock"),
-                "view_change_history": request.user.has_perm("monthly_report.view_change_history"),
-            },
-        }
+            # is_editable, edit_until, auto_sync_enabled, is_published, permissions
+            **_month_page_state(request.user, month_date),
+        },
+        # Кириллица как есть, а не \uXXXX: ответ на 100 строк ~на треть меньше
+        json_dumps_params={"ensure_ascii": False},
     )
 
 

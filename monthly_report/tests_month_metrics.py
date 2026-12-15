@@ -9,10 +9,16 @@
 from datetime import date
 
 from django.contrib.auth import get_user_model
-from django.test import TestCase, modify_settings
+from django.test import TestCase, modify_settings, override_settings
 
 from monthly_report.models import MonthlyReport
 from monthly_report.views import COUNTER_FIELDS, _calculate_month_metrics, invalidate_month_metrics_cache
+
+# Изолированный кэш: при доступном Redis тесты иначе пишут метрики тестовых месяцев в кэш разработки
+LOCMEM_CACHES = {
+    alias: {"BACKEND": "django.core.cache.backends.locmem.LocMemCache", "LOCATION": f"test-month-metrics-{alias}"}
+    for alias in ("default", "sessions", "inventory")
+}
 
 NO_OIDC_REFRESH = {
     "remove": [
@@ -39,6 +45,7 @@ def _report(month, serial, ip="", start=0, end=0, manual=False, inventory=None):
     )
 
 
+@override_settings(CACHES=LOCMEM_CACHES)
 class MonthMetricsUnchangedTests(TestCase):
     def setUp(self):
         self.month = date(2026, 3, 1)
@@ -73,6 +80,7 @@ class MonthMetricsUnchangedTests(TestCase):
         self.assertEqual(_calculate_month_metrics(self.month, perms)["completion_percentage"], 100.0)
 
 
+@override_settings(CACHES=LOCMEM_CACHES)
 @modify_settings(MIDDLEWARE=NO_OIDC_REFRESH)
 class MonthsListDiffTests(TestCase):
     def setUp(self):

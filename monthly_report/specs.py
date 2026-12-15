@@ -79,6 +79,44 @@ def get_serial_override(serial_number: str) -> Optional[SerialEditOverride]:
     return override
 
 
+def prefetch_spec_caches(model_names: Iterable[Optional[str]], serial_numbers: Iterable[Optional[str]]) -> None:
+    """
+    Заполняет SPEC_CACHE и SERIAL_OVERRIDE_CACHE для целого месяца двумя запросами
+    вместо запроса на каждую строку (после рестарта или сброса кэша это тысячи запросов).
+    Обе таблицы маленькие (сотни спецификаций, единицы исключений) - читаем целиком.
+
+    Сопоставление без учёта регистра, как iexact в get_*, - только для ASCII-ключей: для них регистр
+    одинаково сворачивают Python и PostgreSQL (locale C не трогает кириллицу). Остальные ключи get_*
+    дочитают по одному, как раньше.
+    """
+
+    def _pending(values, cache):
+        keys = set()
+        for value in values:
+            key = (value or "").lower()
+            if key and key.isascii() and key not in cache:
+                keys.add(key)
+        return keys
+
+    spec_keys = _pending((_norm_model_name(m) for m in model_names), SPEC_CACHE)
+    if spec_keys:
+        found = {}
+        for spec in PrinterModelSpec.objects.order_by("pk"):
+            found.setdefault(spec.model_name.lower(), spec)
+        for key in spec_keys:
+            # Отсутствие спецификации не кэшируем - как get_spec_for_model_name (новая спецификация видна сразу)
+            if key in found:
+                SPEC_CACHE[key] = found[key]
+
+    serial_keys = _pending(((s or "").strip() for s in serial_numbers), SERIAL_OVERRIDE_CACHE)
+    if serial_keys:
+        found = {}
+        for override in SerialEditOverride.objects.order_by("pk"):
+            found.setdefault(override.serial_number.strip().lower(), override)
+        for key in serial_keys:
+            SERIAL_OVERRIDE_CACHE[key] = found.get(key)
+
+
 def is_auto_locked(report: MonthlyReport, user) -> bool:
     """
     Определяет, заблокировано ли ручное редактирование end-полей для отчёта.
