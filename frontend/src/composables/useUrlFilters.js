@@ -9,14 +9,66 @@ import { watch, onMounted } from 'vue'
  * @param {boolean} options.autoSync - Автоматически синхронизировать при изменении filters (по умолчанию false)
  * @returns {Object} - Методы для работы с URL
  */
+// Адресная строка хранит фильтры, пока они короткие: ссылку длиннее ~8 КБ режет nginx.
+// Не влезшие параметры (обычно колонный фильтр на сотни значений) выкидываем из URL,
+// а полный набор кладём в sessionStorage; в URL остаётся метка _lf=<id>. F5 и «назад»
+// восстанавливают набор в этой вкладке, а по ссылке коллега получит только короткую часть.
+const LONG_FILTERS_PARAM = '_lf'
+const MAX_URL_QUERY_LENGTH = 2000
+const STORAGE_KEY = 'urlFilters:long'
+const STORAGE_MAX_ENTRIES = 30
+
+function readLongFilters() {
+  try {
+    return JSON.parse(sessionStorage.getItem(STORAGE_KEY)) || {}
+  } catch (e) {
+    return {}
+  }
+}
+
+function rememberLongFilters(id, fullQuery) {
+  try {
+    const stored = readLongFilters()
+    stored[id] = fullQuery
+    const keys = Object.keys(stored)
+    keys.slice(0, Math.max(0, keys.length - STORAGE_MAX_ENTRIES)).forEach(k => delete stored[k])
+    sessionStorage.setItem(STORAGE_KEY, JSON.stringify(stored))
+  } catch (e) {
+    // sessionStorage недоступен или переполнен — останется короткий URL
+  }
+}
+
+function shortenQuery(params) {
+  const short = new URLSearchParams(params)
+  while (short.toString().length > MAX_URL_QUERY_LENGTH) {
+    let longestKey = null
+    let longestLen = -1
+    short.forEach((value, key) => {
+      if (value.length > longestLen) {
+        longestKey = key
+        longestLen = value.length
+      }
+    })
+    if (longestKey === null) break
+    short.delete(longestKey)
+    // Условие (__op) без своего списка значений не имеет смысла
+    if (longestKey.endsWith('__in')) short.delete(longestKey.replace(/__in$/, '__op'))
+  }
+  return short.toString()
+}
+
 export function useUrlFilters(filters, onFiltersChanged, options = {}) {
   const { autoSync = false } = options
 
   /**
-   * Читает фильтры из URL и обновляет объект filters
+   * Читает фильтры из URL (или полный набор из sessionStorage, если URL был укорочен) и обновляет filters
    */
   function loadFiltersFromUrl() {
-    const params = new URLSearchParams(window.location.search)
+    const urlParams = new URLSearchParams(window.location.search)
+    const longId = urlParams.get(LONG_FILTERS_PARAM)
+    const longQuery = longId ? readLongFilters()[longId] : undefined
+    const params = new URLSearchParams(longQuery !== undefined ? longQuery : urlParams)
+    params.delete(LONG_FILTERS_PARAM)
     let hasChanges = false
 
     // Проходим по всем параметрам URL и обновляем filters
@@ -72,7 +124,15 @@ export function useUrlFilters(filters, onFiltersChanged, options = {}) {
       }
     })
 
-    const queryString = params.toString()
+    const fullQuery = params.toString()
+    let queryString = fullQuery
+    if (fullQuery.length > MAX_URL_QUERY_LENGTH) {
+      const id = Date.now().toString(36) + Math.random().toString(36).slice(2, 6)
+      rememberLongFilters(id, fullQuery)
+      const short = new URLSearchParams(shortenQuery(params))
+      short.set(LONG_FILTERS_PARAM, id)
+      queryString = short.toString()
+    }
     const newUrl = queryString
       ? `${window.location.pathname}?${queryString}`
       : window.location.pathname

@@ -113,9 +113,15 @@ class SessionManager {
       try {
         response = await originalFetch.apply(this, args);
       } catch (error) {
-        // CSP блокировка или сеть недоступна
+        // CSP блокировка (редирект на Keycloak), сеть недоступна или сервер оборвал запрос
         const url = typeof args[0] === 'string' ? args[0] : (args[0]?.url || '');
-        if (self._isAppUrl(url)) {
+        if (self._isAppUrl(url) && error?.name !== 'AbortError') {
+          // Сессия жива (heartbeat при необходимости сам обновил OIDC-токен) — повторяем
+          // запрос один раз; если он снова падает, это сбой самого запроса, а не логина:
+          // реавторизация и уход на логин тут ничего не исправят
+          if (await self._sessionAlive()) {
+            return originalFetch.apply(this, args);
+          }
           self.log('Fetch error for', url, '- attempting silent reauth');
           const success = await self.silentReauth();
           if (success) {
@@ -217,6 +223,29 @@ class SessionManager {
     this.log('Redirecting to login...');
     const currentUrl = window.location.pathname + window.location.search;
     window.location.href = `${this.loginUrl}?next=${encodeURIComponent(currentUrl)}`;
+  }
+
+  /**
+   * Быстрая проверка, что Django-сессия жива (heartbeat не требует свежего OIDC-токена).
+   * @returns {Promise<boolean>}
+   */
+  async _sessionAlive() {
+    try {
+      const originalFetch = window._originalFetch || window.fetch;
+      const response = await originalFetch.call(window, this.heartbeatUrl, {
+        method: 'POST',
+        headers: {
+          'X-CSRFToken': this.getCSRFToken(),
+          'X-Requested-With': 'XMLHttpRequest',
+          'Content-Type': 'application/json'
+        },
+        credentials: 'same-origin',
+        redirect: 'manual'
+      });
+      return response.ok;
+    } catch (e) {
+      return false;
+    }
   }
 
   _isAppUrl(url) {

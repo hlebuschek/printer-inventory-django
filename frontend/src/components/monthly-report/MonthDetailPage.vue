@@ -293,6 +293,7 @@
 import { ref, reactive, computed, onMounted, onUnmounted, watch } from 'vue'
 import { useToast } from '../../composables/useToast'
 import { useUrlFilters } from '../../composables/useUrlFilters'
+import { fetchWithParams } from '../../utils/api'
 import MonthReportTable from './MonthReportTable.vue'
 
 const props = defineProps({
@@ -642,7 +643,7 @@ async function loadReports() {
       params.set('page', filters.page)
     }
 
-    const response = await fetch(`/monthly-report/api/month/${props.year}/${props.month}/?${params}`)
+    const response = await fetchWithParams(`/monthly-report/api/month/${props.year}/${props.month}/`, params)
     const data = await response.json()
 
     if (data.ok) {

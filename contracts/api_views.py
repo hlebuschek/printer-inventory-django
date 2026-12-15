@@ -11,6 +11,7 @@ from django.db.models.functions import Collate, Concat, Cast, ExtractMonth, Extr
 from django.http import JsonResponse
 
 from inventory.models import Organization
+from printer_inventory.filter_params import filter_params
 
 from .api_docs_decorators import (
     api_contract_devices_schema,
@@ -95,8 +96,8 @@ def _apply_standard_filter(qs, g, param_key, field_name):
     return qs
 
 
-def _apply_acceptance_filter(qs, request):
-    raw = request.GET.get("acceptance__in", "").strip() or request.GET.get("acceptance", "").strip()
+def _apply_acceptance_filter(qs, g):
+    raw = g.get("acceptance__in", "").strip() or g.get("acceptance", "").strip()
     if not raw:
         return qs
     values = [v.strip() for v in raw.split("||") if v.strip() in ACCEPTANCE_FILTER_Q]
@@ -192,6 +193,7 @@ def api_contract_devices(request):
     """
     API для получения списка устройств по договорам с фильтрацией и пагинацией
     """
+    params = filter_params(request)
     # Проверяем доступность integrations приложения
     try:
         from integrations.models import GLPISync
@@ -214,7 +216,7 @@ def api_contract_devices(request):
         qs = qs.prefetch_related(latest_sync_prefetch)
 
     # Поиск по ключевому слову (q)
-    q = request.GET.get("q", "").strip()
+    q = params.get("q", "").strip()
     if q:
         q_upper = q.upper()
         qs = qs.annotate(
@@ -247,12 +249,12 @@ def api_contract_devices(request):
     }
 
     for param_key, field_name in filter_fields.items():
-        qs = _apply_standard_filter(qs, request.GET, param_key, field_name)
+        qs = _apply_standard_filter(qs, params, param_key, field_name)
 
     # Фильтр по GLPI статусу
     if has_integrations:
-        glpi_status_multi = request.GET.get("glpi_status__in", "").strip()
-        glpi_status_single = request.GET.get("glpi_status", "").strip()
+        glpi_status_multi = params.get("glpi_status__in", "").strip()
+        glpi_status_single = params.get("glpi_status", "").strip()
         logger.info(
             f"[GLPI FILTER] Входящие параметры - glpi_status__in: '{glpi_status_multi}', glpi_status: '{glpi_status_single}'"
         )
@@ -318,8 +320,8 @@ def api_contract_devices(request):
                 pass
 
         # Фильтр по состоянию в GLPI (glpi_state_name)
-        glpi_state_multi = request.GET.get("glpi_state__in", "").strip()
-        glpi_state_single = request.GET.get("glpi_state", "").strip()
+        glpi_state_multi = params.get("glpi_state__in", "").strip()
+        glpi_state_single = params.get("glpi_state", "").strip()
 
         state_names = []
         if glpi_state_multi:
@@ -357,8 +359,8 @@ def api_contract_devices(request):
                 pass
 
     # Фильтр по месяцу обслуживания
-    service_multi = request.GET.get("service_month__in", "").strip()
-    service_single = request.GET.get("service_month", "").strip()
+    service_multi = params.get("service_month__in", "").strip()
+    service_single = params.get("service_month", "").strip()
 
     if service_multi:
         values = [v.strip() for v in service_multi.split("||") if v.strip()]
@@ -396,9 +398,7 @@ def api_contract_devices(request):
                 pass
 
     # Фильтр по автору заявки Okdesk
-    okdesk_author_filter = (
-        request.GET.get("okdesk_author__in", "").strip() or request.GET.get("okdesk_author", "").strip()
-    )
+    okdesk_author_filter = params.get("okdesk_author__in", "").strip() or params.get("okdesk_author", "").strip()
     if okdesk_author_filter:
         try:
             from integrations.models import OkdeskIssue
@@ -421,12 +421,8 @@ def api_contract_devices(request):
             pass
 
     # Фильтр по активным/просроченным заявкам Okdesk
-    okdesk_active_filter = (
-        request.GET.get("okdesk_active__in", "").strip() or request.GET.get("okdesk_active", "").strip()
-    )
-    okdesk_overdue_filter = (
-        request.GET.get("okdesk_overdue__in", "").strip() or request.GET.get("okdesk_overdue", "").strip()
-    )
+    okdesk_active_filter = params.get("okdesk_active__in", "").strip() or params.get("okdesk_active", "").strip()
+    okdesk_overdue_filter = params.get("okdesk_overdue__in", "").strip() or params.get("okdesk_overdue", "").strip()
 
     if okdesk_active_filter or okdesk_overdue_filter:
         try:
@@ -458,10 +454,10 @@ def api_contract_devices(request):
             pass
 
     # Фильтр по приёмке (счётчик + PDF)
-    qs = _apply_acceptance_filter(qs, request)
+    qs = _apply_acceptance_filter(qs, params)
 
     # Сортировка. Колонки Okdesk и GLPI считаются уже после выборки, по ним не сортируем.
-    sort_param = request.GET.get("sort", "").strip()
+    sort_param = params.get("sort", "").strip()
     if sort_param:
         descending = sort_param.startswith("-")
         sort_field = SORT_FIELDS.get(sort_param.removeprefix("-"))
@@ -471,8 +467,8 @@ def api_contract_devices(request):
             qs = qs.order_by(f"-{sort_field}" if descending else sort_field, "id")
 
     # Пагинация
-    page_number = request.GET.get("page", 1)
-    per_page = int(request.GET.get("per_page", 50))
+    page_number = params.get("page", 1)
+    per_page = int(params.get("per_page", 50))
 
     # Ограничение per_page разумными значениями
     if per_page not in [25, 50, 100, 200, 500, 1000]:
@@ -612,12 +608,13 @@ def api_contract_filters(request):
     API для получения данных для фильтров (списки организаций, городов, и т.д.)
     Кэшируется на 5 минут для ускорения загрузки страницы.
     """
+    params = filter_params(request)
     import hashlib
     import json
     from django.core.cache import cache
 
     # Создаём ключ кэша на основе GET-параметров (для кросс-фильтрации)
-    cache_key_data = sorted(request.GET.items())
+    cache_key_data = sorted(params.items())
     cache_key_hash = hashlib.md5(json.dumps(cache_key_data).encode()).hexdigest()
     cache_key = f"contract_filters:{cache_key_hash}"
 
@@ -657,15 +654,15 @@ def api_contract_filters(request):
         qs = base_devices
         for param_key, field_name in filter_fields.items():
             if param_key != exclude_std:
-                qs = _apply_standard_filter(qs, request.GET, param_key, field_name)
+                qs = _apply_standard_filter(qs, params, param_key, field_name)
         if has_integrations:
             if exclude_special != "glpi_status":
-                qs = _apply_glpi_status_filter(qs, request.GET)
+                qs = _apply_glpi_status_filter(qs, params)
             if exclude_special != "glpi_state":
-                qs = _apply_glpi_state_filter(qs, request.GET)
+                qs = _apply_glpi_state_filter(qs, params)
         if exclude_special != "service_month":
-            qs = _apply_service_month_filter(qs, request.GET)
-        qs = _apply_acceptance_filter(qs, request)
+            qs = _apply_service_month_filter(qs, params)
+        qs = _apply_acceptance_filter(qs, params)
         # ВАЖНО: .order_by() сбрасывает Meta.ordering — иначе Django добавит ORDER BY-колонки
         # в SELECT и DISTINCT будет работать по кортежу, выдавая дубликаты.
         return qs.order_by()
