@@ -69,8 +69,8 @@ class PrinterAdmin(admin.ModelAdmin):
         "device_model__name",
         "device_model__manufacturer__name",
     )
-    autocomplete_fields = ("organization", "device_model")
-    list_select_related = ("organization", "device_model", "device_model__manufacturer")
+    autocomplete_fields = ("organization", "device_model", "replaced_by")
+    list_select_related = ("organization", "device_model", "device_model__manufacturer", "replaced_by")
     ordering = ("ip_address",)
 
     fieldsets = (
@@ -194,9 +194,9 @@ class PrinterAdmin(admin.ModelAdmin):
     def get_queryset(self, request):
         """Оптимизируем запросы"""
         qs = super().get_queryset(request)
-        return qs.select_related("organization", "device_model", "device_model__manufacturer").prefetch_related(
-            "web_parsing_rules"
-        )
+        return qs.select_related(
+            "organization", "device_model", "device_model__manufacturer", "replaced_by"
+        ).prefetch_related("web_parsing_rules")
 
 
 # ═══════════════════════════════════════════════════════════════════════════
@@ -216,7 +216,8 @@ class WebParsingRuleAdmin(admin.ModelAdmin):
     )
     list_filter = ("field_name", "is_calculated", "protocol", "printer__device_model", "created_at")
     search_fields = ("printer__ip_address", "printer__serial_number", "field_name", "xpath", "url_path")
-    list_select_related = ("printer", "printer__device_model")
+    list_select_related = ("printer", "printer__device_model__manufacturer")
+    autocomplete_fields = ("printer",)
     ordering = ("printer", "field_name")
 
     fieldsets = (
@@ -515,7 +516,8 @@ class InventoryTaskAdmin(admin.ModelAdmin):
     list_display = ("printer", "task_timestamp", "colored_status", "match_rule", "short_error")
     list_filter = ("status", HistoricalInconsistencyFilter, "match_rule", "task_timestamp")
     search_fields = ("printer__ip_address", "printer__serial_number", "printer__mac_address")
-    date_hierarchy = "task_timestamp"
+    # date_hierarchy убран: на миллионах задач каждый уровень — DISTINCT DATE_TRUNC по всей таблице,
+    # а фильтр по дате уже есть в list_filter
     list_select_related = ("printer",)
 
     # Оптимизация для редактирования задачи с большим количеством принтеров
@@ -596,6 +598,7 @@ class PrinterChangeLogAdmin(admin.ModelAdmin):
     )
 
     readonly_fields = ("timestamp",)
+    raw_id_fields = ("printer", "related_printer")
 
     def printer_info(self, obj):
         """Информация о принтере"""
@@ -665,6 +668,8 @@ class PrinterChangeLogAdmin(admin.ModelAdmin):
         """Источник изменения"""
         if obj.triggered_by == "auto_poll":
             return mark_safe('<span style="color: #17a2b8;" title="Автоматический опрос">⚙ Авто</span>')
+        if obj.triggered_by == "daemon":
+            return mark_safe('<span style="color: #17a2b8;" title="Плановый опрос (демон)">Плановый опрос</span>')
         if obj.triggered_by == "net_scan":
             return mark_safe('<span style="color: #6f42c1;" title="Сканирование сети">Скан сети</span>')
         return mark_safe('<span style="color: #28a745;" title="Ручное изменение">👤 Вручную</span>')

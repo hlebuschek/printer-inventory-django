@@ -26,8 +26,17 @@ class GLPISyncAdmin(admin.ModelAdmin):
         "contract_device__organization__name",
     )
     readonly_fields = ("checked_at",)
-    list_select_related = ("contract_device", "contract_device__model", "contract_device__organization", "checked_by")
-    date_hierarchy = "checked_at"
+    list_select_related = (
+        "contract_device",
+        "contract_device__model__manufacturer",
+        "contract_device__organization",
+        "contract_device__city",
+        "checked_by",
+    )
+    # Без raw_id форма строит <select> по всем ContractDevice, и __str__ каждого делает запросы (тысячи запросов)
+    raw_id_fields = ("contract_device", "checked_by")
+    # date_hierarchy убран: на сотнях тысяч строк каждый уровень — DISTINCT DATE_TRUNC по всей таблице,
+    # а фильтр по дате уже есть в list_filter
     list_per_page = 50
 
     fieldsets = (
@@ -204,7 +213,12 @@ class OkdeskIssueAdmin(admin.ModelAdmin):
         "contract_device__organization__name",
     )
     raw_id_fields = ("contract_device",)
-    list_select_related = ("contract_device", "contract_device__organization", "instance__service_provider")
+    list_select_related = (
+        "contract_device__organization",
+        "contract_device__city",
+        "contract_device__model__manufacturer",
+        "instance__service_provider",
+    )
     date_hierarchy = "created_at"
     list_per_page = 50
 

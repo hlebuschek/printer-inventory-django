@@ -53,7 +53,17 @@ class Manufacturer(models.Model):
         return self.name
 
 
+class DeviceModelManager(models.Manager):
+    """__str__ модели всегда читает производителя: подтягиваем его сразу, иначе любой select/фильтр
+    по моделям (админка, формы) делает по запросу на каждую строку."""
+
+    def get_queryset(self):
+        return super().get_queryset().select_related("manufacturer")
+
+
 class DeviceModel(models.Model):
+    objects = DeviceModelManager()
+
     manufacturer = models.ForeignKey(
         Manufacturer, verbose_name="Производитель", on_delete=models.PROTECT, related_name="models"
     )

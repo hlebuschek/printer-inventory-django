@@ -1,5 +1,6 @@
 from django.contrib import admin
 from django.contrib.auth.models import User
+from django.db.models import OuterRef, Subquery
 from django.utils.html import format_html
 from django.utils.safestring import mark_safe
 
@@ -27,10 +28,15 @@ class AllowedUserAdmin(admin.ModelAdmin):
 
     colored_status.short_description = "Статус"
 
+    def get_queryset(self, request):
+        # Статус Django-пользователя одним подзапросом, а не запросом на строку
+        django_user = User.objects.filter(username__iexact=OuterRef("username")).order_by("pk")
+        return super().get_queryset(request).annotate(_django_user_active=Subquery(django_user.values("is_active")[:1]))
+
     def has_django_user(self, obj):
-        django_user = User.objects.filter(username__iexact=obj.username).first()
-        if django_user:
-            if django_user.is_active:
+        is_active = obj._django_user_active
+        if is_active is not None:
+            if is_active:
                 return mark_safe('<span style="color: green;">✓ Да</span>')
             else:
                 return mark_safe('<span style="color: orange;">⚠ Неактивен</span>')
@@ -101,7 +107,7 @@ class UserThemePreferenceAdmin(admin.ModelAdmin):
 class UserOkdeskTokenAdmin(admin.ModelAdmin):
     list_display = ("user", "instance", "has_token", "updated_at")
     list_filter = ("instance",)
-    list_select_related = ("instance__service_provider",)
+    list_select_related = ("user", "instance__service_provider")
     search_fields = ("user__username",)
     readonly_fields = ("updated_at",)
     exclude = ("encrypted_token",)
@@ -136,6 +142,7 @@ class EntityChangeLogAdmin(admin.ModelAdmin):
     )
     ordering = ("-timestamp",)
     date_hierarchy = "timestamp"
+    list_select_related = ("user", "content_type")
 
     fieldsets = (
         ("Объект", {"fields": ("content_type", "object_id", "object_repr")}),

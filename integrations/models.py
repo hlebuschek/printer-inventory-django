@@ -72,6 +72,8 @@ class GLPISync(models.Model):
         ordering = ["-checked_at"]
         indexes = [
             models.Index(fields=["contract_device", "-checked_at"]),
+            # сортировка списка (Meta.ordering) — без него админка сортирует всю таблицу
+            models.Index(fields=["-checked_at"], name="glpisync_checked_at_desc"),
             models.Index(fields=["status"]),
             models.Index(fields=["searched_serial"]),
         ]
