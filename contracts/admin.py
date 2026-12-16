@@ -2,6 +2,7 @@ from django import forms
 from django.contrib import admin, messages
 from django.contrib.admin import SimpleListFilter
 from django.db import transaction
+from django.db.models import Count, Prefetch
 from django.http import HttpResponseRedirect
 from django.shortcuts import redirect, render
 from django.urls import path
@@ -73,13 +74,17 @@ class CartridgeAdmin(admin.ModelAdmin):
 
     color_badge.short_description = "Цвет"
 
+    def get_queryset(self, request):
+        return super().get_queryset(request).annotate(_compatible_count=Count("compatible_models", distinct=True))
+
     def compatible_count(self, obj):
-        count = obj.compatible_models.count()
+        count = obj._compatible_count
         if count > 0:
             return format_html('<span style="color: #28a745; font-weight: bold;">{} моделей</span>', count)
         return "—"
 
     compatible_count.short_description = "Совместимых моделей"
+    compatible_count.admin_order_field = "_compatible_count"
 
 
 class DeviceModelCartridgeInline(admin.TabularInline):
@@ -107,8 +112,17 @@ class DeviceModelAdmin(admin.ModelAdmin):
     has_network_port_badge.short_description = "Сетевой порт"
     has_network_port_badge.admin_order_field = "has_network_port"
 
+    def get_queryset(self, request):
+        return (
+            super()
+            .get_queryset(request)
+            .prefetch_related(
+                Prefetch("model_cartridges", queryset=DeviceModelCartridge.objects.select_related("cartridge"))
+            )
+        )
+
     def cartridges_list(self, obj):
-        cartridges = obj.model_cartridges.select_related("cartridge").all()
+        cartridges = obj.model_cartridges.all()
         if not cartridges:
             return mark_safe('<span style="color: #dc3545;">Не указаны</span>')
 
@@ -391,7 +405,7 @@ class ContractDeviceAdmin(admin.ModelAdmin):
         return (
             super()
             .get_queryset(request)
-            .select_related("organization", "city", "model__manufacturer", "status", "printer")
+            .select_related("organization", "city", "model__manufacturer", "status", "printer", "service_provider")
         )
 
     def status_badge(self, obj):

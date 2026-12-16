@@ -9,6 +9,9 @@ class ReportGroupItemInline(admin.TabularInline):
     fields = ("sort_order", "printer", "location", "additional_info")
     autocomplete_fields = ("printer",)
 
+    def get_queryset(self, request):
+        return super().get_queryset(request).select_related("group", "printer")
+
 
 @admin.register(ReportGroup)
 class ReportGroupAdmin(admin.ModelAdmin):
@@ -54,4 +57,5 @@ class ReportGroupItemAdmin(admin.ModelAdmin):
     list_filter = ("group",)
     search_fields = ("printer__ip_address", "printer__serial_number", "location", "additional_info")
     autocomplete_fields = ("printer",)
+    list_select_related = ("group", "printer")
     ordering = ("group", "sort_order")

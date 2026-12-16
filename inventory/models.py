@@ -467,6 +467,7 @@ class PrinterChangeLog(models.Model):
 
     TRIGGERED_BY_CHOICES = [
         ("auto_poll", "Автоопрос"),
+        ("daemon", "Плановый опрос"),
         ("manual", "Вручную"),
         ("net_scan", "Сканирование сети"),
     ]

@@ -268,6 +268,9 @@ class CounterChangeLogAdmin(admin.ModelAdmin):
     list_filter = ("change_source", "field_name", "timestamp")
     search_fields = ("user__username", "monthly_report__organization")
     readonly_fields = ("timestamp",)
+    list_select_related = ("user", "monthly_report")
+    # Без raw_id форма рендерит <select> со всеми строками MonthlyReport (десятки тысяч) -> секунды и мегабайты HTML
+    raw_id_fields = ("monthly_report", "user")
 
 
 @admin.register(BulkChangeLog)
@@ -275,6 +278,8 @@ class BulkChangeLogAdmin(admin.ModelAdmin):
     list_display = ("started_at", "user", "operation_type", "records_affected", "success")
     list_filter = ("operation_type", "success", "started_at")
     readonly_fields = ("started_at", "finished_at")
+    list_select_related = ("user",)
+    raw_id_fields = ("user",)
 
 
 @admin.register(SerialEditOverride)
