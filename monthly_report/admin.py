@@ -99,6 +99,60 @@ class MonthlyReportAdmin(admin.ModelAdmin):
     # Действия
     actions = ("export_as_csv", "recalculate_metrics", "rename_organization")
 
+    # ----- Сохранение: как ручная правка на фронте -----
+
+    def save_model(self, request, obj, form, change):
+        """Флаги ручного ввода, журнал, пересчёт total_prints группы дублей и WebSocket — как в api_update_counters."""
+        from .forms import COUNTER_FIELDS
+        from .services.counter_edit import finalize_counter_edit
+
+        old = None
+        if change:
+            old = (
+                MonthlyReport.objects.filter(pk=obj.pk)
+                .values("month", "serial_number", "inventory_number", *COUNTER_FIELDS)
+                .first()
+            )
+        changes = {}
+        for name in sorted(COUNTER_FIELDS):
+            new_value = getattr(obj, name)
+            old_value = old[name] if old else None
+            if old is None and not new_value:
+                continue  # новая строка: нули/пустые не журналируем
+            if old_value != new_value:
+                changes[name] = (old_value, new_value)
+                if name.endswith("_end"):
+                    # иначе следующий опрос принтера перезапишет введённое значение
+                    obj.mark_field_as_manually_edited(name)
+
+        super().save_model(request, obj, form, change)
+
+        old_group = (old["month"], old["serial_number"], old["inventory_number"]) if old else None
+        finalize_counter_edit(
+            obj,
+            request.user,
+            changes,
+            request=request,
+            comment="Ручное редактирование через админку",
+            old_group=old_group,
+        )
+        self.message_user(request, _("Итог за месяц пересчитан: %(total)s") % {"total": obj.total_prints})
+
+    def delete_model(self, request, obj):
+        from .services import recompute_group
+
+        key = (obj.month, obj.serial_number, obj.inventory_number)
+        super().delete_model(request, obj)
+        recompute_group(*key)  # оставшиеся строки группы дублей
+
+    def delete_queryset(self, request, queryset):
+        from .services import recompute_group
+
+        keys = set(queryset.values_list("month", "serial_number", "inventory_number"))
+        super().delete_queryset(request, queryset)
+        for key in keys:
+            recompute_group(*key)
+
     # ----- Представления колонок -----
 
     @admin.display(description=_("Месяц"))

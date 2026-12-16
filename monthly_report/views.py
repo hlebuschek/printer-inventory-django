@@ -7,9 +7,6 @@ import re
 import time
 from datetime import date, datetime
 
-from asgiref.sync import async_to_sync
-
-from channels.layers import get_channel_layer
 from django.contrib.auth.decorators import login_required, permission_required
 from django.contrib.auth.mixins import LoginRequiredMixin, PermissionRequiredMixin
 from django.core.cache import cache
@@ -28,6 +25,8 @@ from .models import CounterChangeLog, MonthControl, MonthlyReport
 from .models_modelspec import SerialEditOverride
 from .services import recompute_for_report
 from .services.audit_service import AuditService
+from .services.counter_edit import annotate_anomalies as _annotate_anomalies_api
+from .services.counter_edit import finalize_counter_edit
 from .specs import (
     allowed_counter_fields,
     clear_serial_override_cache,
@@ -717,120 +716,14 @@ def api_update_counters(request, pk: int):
     all_fields_to_update = updated + manual_flag_fields
     obj.save(update_fields=all_fields_to_update)
 
-    # АУДИТ: Записываем историю изменений
-    if changes_for_audit:
-        try:
-            AuditService.log_multiple_changes(
-                monthly_report=obj,
-                user=user,
-                changes=changes_for_audit,
-                request=request,
-                change_source="manual",
-                comment="Ручное редактирование через веб-интерфейс",
-            )
-        except Exception as e:
-            # Не прерываем выполнение если аудит не сработал
-            logger.error(f"Ошибка записи аудита: {e}")
-
-    # пересчитываем только свою группу
-    recompute_for_report(obj)
-
-    # GRANULAR UPDATE: Получаем все записи группы для отправки обновлений total_prints
-    # Формируем запрос для группы (аналогично recompute_group)
-    sn = (obj.serial_number or "").strip()
-    inv = (obj.inventory_number or "").strip()
-
-    group_reports = []
-    if sn or inv:
-        qs = MonthlyReport.objects.filter(month=obj.month)
-        if sn:
-            qs = qs.filter(serial_number__iexact=sn)
-        else:
-            qs = qs.filter(inventory_number__iexact=inv)
-        group_reports = [
-            {"id": r["id"], "total_prints": r["total_prints"]}
-            for r in qs.values("id", "total_prints", "serial_number", "inventory_number")
-            if (r["serial_number"] or "").strip() == sn and (r["inventory_number"] or "").strip() == inv
-        ]
-    if not any(r["id"] == obj.id for r in group_reports):
-        # Строка без ключей (или не найденная по ним) — её итог тоже надо разослать
-        group_reports.append(MonthlyReport.objects.filter(pk=obj.pk).values("id", "total_prints").first())
-
-    obj.refresh_from_db()
+    # Журнал + пересчёт группы дублей + WebSocket — общий код с админкой
+    finalize_counter_edit(
+        obj, user, changes_for_audit, request=request, comment="Ручное редактирование через веб-интерфейс"
+    )
 
     # Вычисляем информацию об аномалии для обновлённого объекта
     anomaly_data = _annotate_anomalies_api([obj], obj.month, threshold=2000)
     anomaly_info = anomaly_data.get(obj.id, {"is_anomaly": False, "has_history": False})
-
-    # REAL-TIME UPDATE: Отправляем WebSocket уведомление об изменениях другим пользователям
-    if changes_for_audit:
-        try:
-            channel_layer = get_channel_layer()
-            # Формируем имя группы по году-месяцу
-            year = obj.month.year
-            month = obj.month.month
-            room_group_name = f"monthly_report_{year}_{month:02d}"
-
-            # Отправляем уведомление для каждого измененного поля
-            for field_name, (old_val, new_val) in changes_for_audit.items():
-                # Определяем, является ли это поле ручным редактированием
-                manual_field_name = None
-                is_manual = False
-                if field_name.endswith("_end"):
-                    # Для end полей проверяем соответствующий флаг manual
-                    manual_field_name = f"{field_name}_manual"
-                    is_manual = getattr(obj, manual_field_name, False)
-
-                async_to_sync(channel_layer.group_send)(
-                    room_group_name,
-                    {
-                        "type": "counter_update",
-                        "report_id": obj.id,
-                        "field": field_name,
-                        "old_value": old_val,
-                        "new_value": new_val,
-                        "is_manual": is_manual,
-                        "manual_field": manual_field_name,
-                        "user_username": user.username,
-                        "user_full_name": user.get_full_name() or user.username,
-                        "timestamp": timezone.now().isoformat(),
-                    },
-                )
-            logger.info(f"WebSocket broadcast sent for {len(changes_for_audit)} field changes in report {obj.id}")
-
-            # GRANULAR UPDATE: Если были изменены end поля, отправляем обновления total_prints для всей группы
-            # Это позволяет избежать полной перезагрузки таблицы на фронте
-            end_fields_changed = any(field.endswith("_end") for field in changes_for_audit.keys())
-            if end_fields_changed and group_reports:
-                logger.info(f"Sending total_prints updates for {len(group_reports)} records in group")
-
-                # Оптимизация: получаем все объекты группы за один запрос
-                group_ids = [r["id"] for r in group_reports]
-                group_objects = list(MonthlyReport.objects.filter(id__in=group_ids))
-
-                # Вычисляем аномалии для всех записей группы за один раз
-                group_anomaly_data = _annotate_anomalies_api(group_objects, obj.month, threshold=2000)
-
-                # Отправляем обновления
-                for report_data in group_reports:
-                    report_anomaly_info = group_anomaly_data.get(
-                        report_data["id"], {"is_anomaly": False, "has_history": False}
-                    )
-
-                    async_to_sync(channel_layer.group_send)(
-                        room_group_name,
-                        {
-                            "type": "total_prints_update",
-                            "report_id": report_data["id"],
-                            "total_prints": report_data["total_prints"],
-                            "is_anomaly": report_anomaly_info.get("is_anomaly", False),
-                            "anomaly_info": report_anomaly_info,
-                        },
-                    )
-
-        except Exception as e:
-            # Не прерываем выполнение если WebSocket не сработал
-            logger.error(f"Ошибка отправки WebSocket уведомления: {e}")
 
     # НОВОЕ: добавляем информацию об ограничениях в ответ
     response_data = {
@@ -1620,88 +1513,6 @@ def api_month_diff(request, year, month):
     )
 
     return JsonResponse(resp)
-
-
-def _annotate_anomalies_api(reports, current_month, threshold=2000):
-    """
-    Аннотирует записи информацией об аномалиях печати
-    Возвращает словарь {report_id: anomaly_info}
-
-    Args:
-        reports: Список объектов MonthlyReport
-        current_month: Дата текущего месяца (date object)
-        threshold: Порог превышения среднего для определения аномалии (по умолчанию 2000)
-
-    Returns:
-        dict: Словарь вида {report_id: anomaly_info_dict}
-    """
-    from django.db.models import Avg, Count
-
-    if not reports:
-        return {}
-
-    serial_numbers = [r.serial_number for r in reports if r.serial_number]
-
-    if not serial_numbers:
-        return {r.id: {"is_anomaly": False, "has_history": False} for r in reports}
-
-    # Получаем средние значения для всех серийных номеров одним запросом
-    averages = (
-        MonthlyReport.objects.filter(serial_number__in=serial_numbers, month__lt=current_month)
-        .values("serial_number")
-        .annotate(avg_prints=Avg("total_prints"), month_count=Count("id"))
-    )
-
-    # Создаем словарь для быстрого поиска
-    avg_dict = {}
-    for item in averages:
-        if item["month_count"] > 0:
-            avg_dict[item["serial_number"]] = {"avg": item["avg_prints"], "count": item["month_count"]}
-
-    # Вычисляем аномалию для каждого отчета
-    result = {}
-    for r in reports:
-        # Проверка на отрицательное значение (сброс счётчика)
-        is_negative = r.total_prints < 0
-
-        if r.serial_number in avg_dict:
-            avg_data = avg_dict[r.serial_number]
-            avg = avg_data["avg"]
-            difference = r.total_prints - avg
-
-            # Аномалия = превышение среднего ИЛИ отрицательное значение
-            is_excess = difference > threshold
-            is_anomaly = is_excess or is_negative
-
-            # Определяем тип аномалии
-            if is_excess and is_negative:
-                anomaly_type = "both"  # И превышение, и сброс (крайне редко)
-            elif is_negative:
-                anomaly_type = "negative"  # Сброс счётчика
-            elif is_excess:
-                anomaly_type = "excess"  # Превышение среднего
-            else:
-                anomaly_type = None
-
-            result[r.id] = {
-                "is_anomaly": is_anomaly,
-                "anomaly_type": anomaly_type,
-                "has_history": True,
-                "average": round(avg, 0),
-                "months_count": avg_data["count"],
-                "difference": round(difference, 0),
-                "percentage": round((difference / avg * 100), 1) if avg > 0 else 0,
-                "threshold": threshold,
-            }
-        else:
-            # Нет истории - проверяем только отрицательное значение
-            result[r.id] = {
-                "is_anomaly": is_negative,
-                "anomaly_type": "negative" if is_negative else None,
-                "has_history": False,
-            }
-
-    return result
 
 
 # Сентинел "(Пустые)" в множественном выборе ColumnFilter
