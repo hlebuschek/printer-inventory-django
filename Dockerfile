@@ -18,7 +18,7 @@ RUN printf '#!/bin/sh\nexit 101\n' > /usr/sbin/policy-rc.d && chmod +x /usr/sbin
 
 # Актуальный официальный glpi-agent (+ task-network: glpi-netinventory/netdiscovery).
 # Версию узнаём по редиректу releases/latest — без GitHub API (у него анонимный rate limit).
-# Зафиксировать версию можно build-аргументом: --build-arg GLPI_AGENT_VERSION=1.19
+# Зафиксировать версию можно build-аргументом: --build-arg GLPI_AGENT_VERSION=1.22
 ARG GLPI_AGENT_VERSION=latest
 RUN apt-get update && apt-get install -y --no-install-recommends curl ca-certificates \
     && if [ "$GLPI_AGENT_VERSION" = "latest" ]; then \
@@ -34,10 +34,11 @@ RUN apt-get update && apt-get install -y --no-install-recommends curl ca-certifi
     && cd / && rm -rf /tmp/glpi-debs /var/lib/apt/lists/* \
     && glpi-agent --version
 
-# Наложить модифицированные MibSupport-модули (раздельные A3/A4 счётчики).
+# Наложить модифицированные MibSupport-модули (A3/A4 и HP CDM).
 # apply-patches.sh уронит сборку, если апстрим изменил патчируемые файлы.
 COPY docker/glpi-agent /opt/glpi-agent-patches
-RUN sh /opt/glpi-agent-patches/apply-patches.sh
+RUN --network=none sh /opt/glpi-agent-patches/apply-patches.sh \
+    && python /opt/glpi-agent-patches/tests/check_xml.py
 
 WORKDIR /app
 

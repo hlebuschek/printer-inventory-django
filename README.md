@@ -131,15 +131,29 @@ docker compose -f docker-compose.stack.yml --env-file .env.docker --profile keyc
 |------|-----------|
 | `Dockerfile` | Multi-stage: сборка Vue (Vite) → python 3.12 + glpi-agent + патчи |
 | `docker-compose.stack.yml` | Все сервисы стека (db, redis, app, worker, beat, nginx) |
-| `docker/glpi-agent/mibsupport/*.pm` | Модифицированные модули агента (A3/A4 счётчики) |
-| `docker/glpi-agent/apply-patches.sh` | Guard: сборка падает, если апстрим изменил патчируемые файлы |
-| `docker/glpi-agent/pristine.sha256` | Эталонные хэши чистых версий модулей (не менялись с 1.16) |
+| `docker/glpi-agent/mibsupport/*.pm` | Модули R2: счётчики A3/A4 и распознавание HP по Private OID |
+| `docker/glpi-agent/HpCDM.pm` | Дополнение показаний HP по HTTPS, устанавливается в `SNMP/`, не в `MibSupport/` |
+| `docker/glpi-agent/apply-patches.sh` | Проверка исходных модулей и установка локальных версий |
+| `docker/glpi-agent/pristine.sha256` | SHA256 пяти оригинальных модулей до установки патчей |
+| `docker/glpi-agent/tests/` | Проверка XML реальной команды `glpi-netinventory --file` на сокращённых обезличенных данных |
 | `docker/entrypoint.sh` | web (migrate + bootstrap_roles + daphne) / worker / beat |
 | `docker/nginx/default.conf` | Статика + проксирование HTTP и WebSocket на daphne |
 
-Обновление агента в образе: пересобрать (`docker compose -f docker-compose.stack.yml --env-file .env.docker build --no-cache app`).
-Если апстрим изменил один из 5 патчируемых модулей, guard остановит сборку — тогда нужно
-перенести правки на новую версию файла и обновить `pristine.sha256`.
+Docker устанавливает официальный DEB, а не AppImage с хоста. Без кэша выбирается последний релиз;
+для воспроизводимой сборки добавьте `--build-arg GLPI_AGENT_VERSION=1.22` перед `app`.
+
+```bash
+docker compose -f docker-compose.stack.yml --env-file .env.docker build --no-cache app
+docker run --rm --network none --entrypoint python printer-inventory:latest /opt/glpi-agent-patches/tests/check_xml.py
+docker compose -f docker-compose.stack.yml --env-file .env.docker up -d app worker beat
+```
+
+При изменении любого из пяти оригинальных модулей или появлении штатного `HpCDM.pm` сборка
+остановится. Сначала сравните исходники, перенесите изменения и только потом обновляйте хэши.
+Сборка также проверяет XML без сети. Для HP в тесте подменяется только транспорт CDM: принтер не нужен.
+При реальном опросе HP с `CDMDIS` требуется доступ к TCP/443 устройства в частной IPv4-сети.
+Агент допускает самоподписанные сертификаты, не передаёт учётные данные и не следует редиректам.
+Используйте только в доверенных сетях. Для отключения задайте `GLPI_HP_CDM_DISABLED=1` в окружении worker.
 
 ### HP CDM при установке без Docker
 
