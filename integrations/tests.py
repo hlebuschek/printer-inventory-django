@@ -266,7 +266,7 @@ FOREIGN_COMPANY_422 = {
 @patch("integrations.services_okdesk_issue.requests.get")
 @patch("integrations.services_okdesk_issue.requests.post")
 class CreateIssueSendModeTests(_CreateIssueTestBase):
-    """Ключ сотрудника задан -> заявка им с привязкой; иначе/при отказе -> личный токен."""
+    """Личный токен приоритетен, ключ сотрудника резервный. Привязку сохраняем."""
 
     def setUp(self):
         super().setUp()
@@ -292,8 +292,9 @@ class CreateIssueSendModeTests(_CreateIssueTestBase):
 
     # --- ключ сотрудника задан ---
 
-    def test_staff_token_used_first_with_full_link_and_contact(self, mock_post, mock_get):
+    def test_staff_token_with_full_link_and_contact(self, mock_post, mock_get):
         self._with_staff_token()
+        self.token.delete()
         mock_post.return_value = _resp(200, {"id": 9001})
         mock_get.return_value = _resp(200, {"id": 4, "name": "U"})
 
@@ -310,18 +311,40 @@ class CreateIssueSendModeTests(_CreateIssueTestBase):
         self.assertEqual(OkdeskContactLink.objects.get(instance=self.amb_instance, user=self.user).contact_id, 4)
         self.assertTrue(OkdeskIssue.objects.filter(issue_id=9001, contract_device=self.device).exists())
 
-    def test_staff_token_works_without_personal_token(self, mock_post, mock_get):
+    def test_personal_token_first_with_full_link(self, mock_post, mock_get):
         self._with_staff_token()
-        self.token.delete()
         mock_post.return_value = _resp(200, {"id": 9002})
-        mock_get.return_value = _resp(200, {"id": 4})
 
         response = self._post(self.device)
 
         self.assertEqual(response.json(), {"ok": True, "issue_id": 9002})
+        [(token, issue)] = self._calls(mock_post)
+        self.assertEqual(token, "test-token")
+        self.assertEqual(issue["company_id"], 15)
+        self.assertEqual(issue["maintenance_entity_id"], 77)
+        self.assertEqual(issue["equipment_ids"], [501])
+        self.assertNotIn("contact_id", issue)
+        mock_get.assert_not_called()
+
+    def test_personal_issue_uses_reassigned_company_after_sync(self, mock_post, mock_get):
+        from .tasks import sync_okdesk_equipment
+
+        self._with_staff_token()
+        item = {"id": 501, "serial_number": "SN-1", "company": {"id": 92}, "maintenance_entity": {"id": 81}}
+        mock_get.return_value = _resp(200, [item])
+        sync_okdesk_equipment.run()
+        mock_post.return_value = _resp(200, {"id": 9010})
+
+        self.assertTrue(self._post(self.device).json()["ok"])
+        [(token, issue)] = self._calls(mock_post)
+        self.assertEqual(token, "test-token")
+        self.assertEqual(issue["company_id"], 92)
+        self.assertEqual(issue["maintenance_entity_id"], 81)
+        self.assertEqual(issue["equipment_ids"], [501])
 
     def test_cached_contact_is_not_searched_again(self, mock_post, mock_get):
         self._with_staff_token()
+        self.token.delete()
         OkdeskContactLink.objects.create(instance=self.amb_instance, user=self.user, contact_id=7)
         mock_post.return_value = _resp(200, {"id": 9003})
 
@@ -332,6 +355,7 @@ class CreateIssueSendModeTests(_CreateIssueTestBase):
 
     def test_contact_found_by_unique_full_name(self, mock_post, mock_get):
         self._with_staff_token()
+        self.token.delete()
         self.user.email, self.user.last_name, self.user.first_name = "", "Иванов", "Пётр"
         self.user.save()
         mock_post.return_value = _resp(200, {"id": 9004})
@@ -345,6 +369,7 @@ class CreateIssueSendModeTests(_CreateIssueTestBase):
 
     def test_contact_not_found_sent_by_staff_without_contact(self, mock_post, mock_get):
         self._with_staff_token()
+        self.token.delete()
         self.user.email, self.user.last_name, self.user.first_name = "", "Иванов", "Пётр"
         self.user.save()
         mock_post.return_value = _resp(200, {"id": 9005})
@@ -359,23 +384,23 @@ class CreateIssueSendModeTests(_CreateIssueTestBase):
         self.assertEqual(issue["company_id"], 15)
         self.assertFalse(OkdeskContactLink.objects.exists())
 
-    def test_staff_rejected_falls_back_to_personal_token(self, mock_post, mock_get):
+    def test_access_denied_falls_back_to_staff_with_same_link(self, mock_post, mock_get):
         self._with_staff_token()
         mock_get.return_value = _resp(200, {"id": 4})
-        mock_post.side_effect = [
-            _resp(403, {"errors": "нет прав"}),
-            _resp(422, FOREIGN_COMPANY_422),
-            _resp(200, {"id": 9006}),
-        ]
+        for status in (401, 403, 422):
+            with self.subTest(status=status):
+                mock_post.reset_mock()
+                error = FOREIGN_COMPANY_422 if status == 422 else {"errors": "нет прав"}
+                mock_post.side_effect = [_resp(status, error), _resp(201, {"id": 9006})]
+                response = self._post(self.device)
+                self.assertEqual(response.json(), {"ok": True, "issue_id": 9006})
+                [(first, personal), (second, staff)] = self._calls(mock_post)
+                self.assertEqual((first, second), ("test-token", "staff-token"))
+                self.assertEqual(staff, {**personal, "contact_id": 4})
+                self.assertEqual(staff["company_id"], 15)
+                self.assertEqual(staff["equipment_ids"], [501])
 
-        response = self._post(self.device)
-
-        self.assertEqual(response.json(), {"ok": True, "issue_id": 9006})
-        calls = self._calls(mock_post)
-        self.assertEqual([t for t, _ in calls], ["staff-token", "test-token", "test-token"])
-        self.assertNotIn("equipment_ids", calls[2][1])
-
-    def test_staff_timeout_falls_back_to_personal_token(self, mock_post, mock_get):
+    def test_timeout_does_not_duplicate_issue(self, mock_post, mock_get):
         import requests
 
         self._with_staff_token()
@@ -384,8 +409,9 @@ class CreateIssueSendModeTests(_CreateIssueTestBase):
 
         response = self._post(self.device)
 
-        self.assertEqual(response.json(), {"ok": True, "issue_id": 9007})
-        self.assertEqual(self._calls(mock_post)[1][0], "test-token")
+        self.assertEqual(response.status_code, 504)
+        mock_post.assert_called_once()
+        mock_get.assert_not_called()
 
     def test_staff_rejected_without_personal_token_shows_admin_error(self, mock_post, mock_get):
         self._with_staff_token()
@@ -401,7 +427,7 @@ class CreateIssueSendModeTests(_CreateIssueTestBase):
 
     # --- ключа сотрудника нет ---
 
-    def test_personal_token_sends_card_without_company(self, mock_post, mock_get):
+    def test_personal_token_sends_card_with_company(self, mock_post, mock_get):
         mock_post.return_value = _resp(200, {"id": 9008})
 
         response = self._post(self.device)
@@ -411,22 +437,20 @@ class CreateIssueSendModeTests(_CreateIssueTestBase):
         self.assertEqual(token, "test-token")
         self.assertEqual(issue["equipment_ids"], [501])
         self.assertEqual(issue["maintenance_entity_id"], 77)
-        # Для ключа контакта company_id бесполезен — Okdesk подставляет компанию контакта
-        self.assertNotIn("company_id", issue)
+        self.assertEqual(issue["company_id"], 15)
         mock_get.assert_not_called()
 
-    def test_personal_token_foreign_company_retries_unlinked(self, mock_post, mock_get):
+    def test_foreign_company_never_retries_unlinked(self, mock_post, mock_get):
         mock_post.side_effect = [_resp(422, FOREIGN_COMPANY_422), _resp(200, {"id": 9009})]
 
         response = self._post(self.device)
 
-        self.assertEqual(response.json(), {"ok": True, "issue_id": 9009})
-        _, (token, issue) = self._calls(mock_post)
-        self.assertEqual(token, "test-token")
-        for key in ("equipment_ids", "maintenance_entity_id", "company_id", "contact_id"):
-            self.assertNotIn(key, issue)
+        self.assertEqual(response.status_code, 502)
+        self.assertIn("владельца ключа", response.json()["error"])
+        mock_post.assert_called_once()
 
     def test_other_validation_error_is_not_retried(self, mock_post, mock_get):
+        self._with_staff_token()
         mock_post.return_value = _resp(422, {"errors": {"title": ["не может быть пустым"]}})
 
         response = self._post(self.device)
