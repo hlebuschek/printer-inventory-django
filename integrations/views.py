@@ -378,8 +378,8 @@ def _render_issue_custom_params(instance, ctx: dict) -> dict:
 @ensure_csrf_cookie
 def create_okdesk_issue(request):
     """
-    Создаёт заявку в Okdesk: ключом сотрудника инстанса, если он задан, иначе личным
-    токеном пользователя (порядок и фолбэки — integrations.services_okdesk_issue).
+    Создаёт заявку личным токеном пользователя. Резерв — ключ сотрудника инстанса
+    (условия перехода — integrations.services_okdesk_issue).
 
     POST /integrations/okdesk/create-issue/
     Body: {"device_id": 123, "cartridge": "...", "service_type": "Обслуживание", "comment": "..."}
