@@ -698,6 +698,14 @@ class PageCounterAdmin(admin.ModelAdmin):
         "fuser_kit",
         "transfer_kit",
         "waste_toner",
+        "scan_total",
+        "scan_copy",
+        "scan_send",
+        "scan_fax",
+        "copy_total",
+        "sheets_total",
+        "sheets_simplex",
+        "sheets_duplex",
     )
     list_filter = ("recorded_at", "task__printer", "task__printer__organization")
     search_fields = ("task__printer__ip_address", "task__printer__serial_number", "task__printer__mac_address")
