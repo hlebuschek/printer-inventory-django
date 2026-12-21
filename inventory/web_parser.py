@@ -20,6 +20,8 @@ from selenium.webdriver.support import expected_conditions as EC
 from selenium.webdriver.support.ui import WebDriverWait
 from urllib3.util.ssl_ import create_urllib3_context
 
+from .utils import USAGE_TAGS
+
 logger = logging.getLogger(__name__)
 
 
@@ -826,9 +828,15 @@ def export_to_xml(printer, results: Dict[str, Any]) -> str:
     color_a3_elem = ET.SubElement(pagecounters, "COLOR_A3")
     color_a3_elem.text = str(results.get("counter_a3_color", 0))
 
+    for field, tag in USAGE_TAGS.items():
+        if results.get(field) is not None:
+            ET.SubElement(pagecounters, tag).text = str(results[field])
+
     # CARTRIDGES (расходники)
-    if any(k.startswith(("toner_", "drum_")) for k in results.keys()):
+    if results.get("transfer_kit") or any(k.startswith(("toner_", "drum_")) for k in results):
         cartridges = ET.SubElement(device, "CARTRIDGES")
+        if results.get("transfer_kit"):
+            ET.SubElement(cartridges, "TRANSFERKIT").text = str(results["transfer_kit"])
 
         for color in ["black", "cyan", "magenta", "yellow"]:
             toner_key = f"toner_{color}"

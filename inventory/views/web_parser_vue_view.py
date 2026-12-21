@@ -11,6 +11,7 @@ from django.views.decorators.http import require_POST
 
 from access.services.change_log_service import ChangeLogService
 from inventory.models import PollingMethod, Printer, WebParsingRule, WebParsingTemplate
+from inventory.services_cdm import is_hp
 
 
 @login_required
@@ -58,6 +59,7 @@ def web_parser_setup_vue(request, printer_id):
         "rules": rules_data,
         "templates": templates_data,
         "printer_polling_method": printer.polling_method,
+        "hp_cdm": printer.connection_type == "NETWORK" and is_hp(printer),
     }
 
     context = {

@@ -284,6 +284,28 @@ def validate_inventory(data, expected_ip, expected_serial, expected_mac=None):
     return False, "; ".join(error_msg) if error_msg else "Нет совпадений по серийному номеру или MAC", None
 
 
+# Не участвуют в расчёте отпечатков. Поддерживаются и старые агенты с SCANNED/COPYTOTAL.
+USAGE_TAGS = {
+    "scan_total": "SCANNED",
+    "scan_copy": "SCAN_COPY",
+    "scan_send": "SCAN_SEND",
+    "scan_fax": "SCAN_FAX",
+    "copy_total": "COPYTOTAL",
+    "sheets_total": "SHEETS_TOTAL",
+    "sheets_simplex": "SHEETS_SIMPLEX",
+    "sheets_duplex": "SHEETS_DUPLEX",
+}
+
+
+def extract_usage(pc):
+    result = {}
+    for field, tag in USAGE_TAGS.items():
+        value = str(pc.get(tag, "")).strip()
+        if re.fullmatch(r"[0-9]{1,19}", value) and int(value) < 2**63:
+            result[field] = int(value)
+    return result
+
+
 def extract_page_counters(data):
     """
     Возвращает:
@@ -374,6 +396,8 @@ def extract_page_counters(data):
         "total_pages": total_pages,
     }
 
+    result.update(extract_usage(pc))
+
     supply_tags = {
         "drum_black": ["DRUMBLACK", "DEVELOPERBLACK"],
         "drum_cyan": ["DRUMCYAN"],
@@ -400,7 +424,7 @@ def extract_page_counters(data):
     return result
 
 
-def validate_against_history(printer, new_counters):
+def validate_against_history(printer, new_counters, *, confirmed_color=False):
     """
     Валидирует новые счетчики против истории принтера.
 
@@ -509,8 +533,24 @@ def validate_against_history(printer, new_counters):
             ("total_pages", "Общий счетчик"),
         ]
 
+        # Первое подтверждение цветности: весь прежний ЧБ A4 перешёл в цветной A4.
+        # Сравниваем один и тот же пробег, не меняя историю и не отключая проверку скачков.
+        reclassified = (
+            confirmed_color
+            and not latest.color_a4
+            and not latest.bw_a3
+            and not latest.color_a3
+            and not new_has_a3
+            and not new_counters.get("bw_a4")
+            and (latest.bw_a4 or 0) > 0
+            and latest.bw_a4 == latest.total_pages
+            and new_counters.get("color_a4") == new_counters.get("total_pages")
+            and (new_counters.get("total_pages") or 0) >= latest.total_pages
+        )
         for field, name in counters_to_check:
             old_value = getattr(latest, field, None) or 0
+            if reclassified and field in ("bw_a4", "color_a4"):
+                old_value = latest.bw_a4 if field == "color_a4" else 0
             new_value = new_counters.get(field, 0) or 0
 
             # Проверка на уменьшение (более чем на 10%)

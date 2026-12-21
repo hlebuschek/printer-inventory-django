@@ -37,7 +37,18 @@
             <i v-else class="bi bi-check-lg me-1"></i>
             Сохранить
           </button>
-          <div v-if="currentPollingMethod === 'HYBRID'" class="text-info small mt-1">
+          <div v-if="appConfig.initialData?.hp_cdm && ['SNMP', 'HYBRID'].includes(currentPollingMethod)"
+               class="small text-body-secondary mt-1" style="max-width: 32rem">
+            <strong>HP CDM через GLPI Agent.</strong>
+            <template v-if="currentPollingMethod === 'SNMP'">
+              Модифицированный агент 1.22 получает серийный номер и остатки тонера без веб-правил, если аппарат их отдаёт.
+            </template>
+            <template v-else>
+              Если агент вернёт все уровни тонера, указанные в правилах, и других правил нет,
+              браузер не запустится. Иначе сработает веб-парсинг.
+            </template>
+          </div>
+          <div v-else-if="currentPollingMethod === 'HYBRID'" class="text-info small mt-1">
             <i class="bi bi-info-circle"></i>
             SNMP даст серийник/MAC/чёрный картридж, Web добавит цветные
           </div>

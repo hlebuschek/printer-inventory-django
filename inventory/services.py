@@ -16,7 +16,7 @@ from django.conf import settings
 from django.db import transaction
 from django.utils import timezone
 
-from . import services_pjl
+from . import services_cdm, services_pjl
 from .models import (
     DataSource,
     InventoryTask,
@@ -29,6 +29,7 @@ from .models import (
 from .utils import (
     extract_mac_address,
     extract_page_counters,
+    extract_usage,
     run_glpi_command,
     probe_web,
     validate_against_history,
@@ -767,6 +768,7 @@ def _merge_snmp_web_data(snmp_data: dict, web_data: dict, printer_ip: str) -> Tu
         snmp_extracted["model"] = info.get("MODEL")
 
         # Счётчики
+        snmp_extracted.update(extract_usage(pc))
         snmp_extracted["counter"] = pc.get("TOTAL")
         snmp_extracted["counter_a4_bw"] = pc.get("BW_A4")
         snmp_extracted["counter_a3_bw"] = pc.get("BW_A3")
@@ -775,6 +777,8 @@ def _merge_snmp_web_data(snmp_data: dict, web_data: dict, printer_ip: str) -> Tu
 
         # Расходники (CARTRIDGES может быть списком или словарем)
         if isinstance(cart, dict):
+            if cart.get("TRANSFERKIT"):
+                snmp_extracted["transfer_kit"] = cart["TRANSFERKIT"]
             for color in ["BLACK", "CYAN", "MAGENTA", "YELLOW"]:
                 toner_key = f"TONER{color}"
                 drum_key = f"DRUM{color}"
@@ -1066,6 +1070,7 @@ def _store_success(
     note: str = "",
     pjl_total: Optional[int] = None,
     reject_reason: str = "",
+    confirmed_color: bool = False,
 ) -> Tuple[bool, str]:
     """
     Историческая валидация, сохранение счётчиков, договоры, месячные отчёты, WS-уведомление.
@@ -1077,7 +1082,9 @@ def _store_success(
         historical_valid, historical_error = False, reject_reason
     else:
         try:
-            historical_valid, historical_error, validation_rule = validate_against_history(printer, counters)
+            historical_valid, historical_error, validation_rule = validate_against_history(
+                printer, counters, confirmed_color=confirmed_color
+            )
         except Exception as e:
             logger.error(f"Historical validation error for {ip}: {e}", exc_info=True)
             historical_valid = True
@@ -1211,7 +1218,7 @@ def run_inventory_for_printer(
 ) -> Tuple[bool, str]:
     """
     Полный цикл инвентаризации с автоматическим выбором метода.
-    Если у принтера есть правила веб-парсинга - используется WEB, иначе SNMP.
+    Для HP данные CDM приходят в XML агента без отдельного запроса из Django.
 
     Args:
         printer_id: ID принтера
@@ -1246,6 +1253,8 @@ def run_inventory_for_printer(
 
         web_rules = WebParsingRule.objects.filter(printer=printer)
         use_web_parsing = web_rules.exists()
+        agent_device = None
+        used_web = printer.polling_method == PollingMethod.WEB
 
         # ───────────────────────────────────────────────────────────
         # СОВМЕЩЁННЫЙ ОПРОС (HYBRID)
@@ -1275,33 +1284,41 @@ def run_inventory_for_printer(
                 InventoryTask.objects.create(printer=printer, status="FAILED", error_message=error_msg)
                 return False, error_msg
 
-            # 2. Потом Web
-            web_success, web_results, web_error = execute_web_parsing(printer, list(web_rules))
-            if not web_success:
-                InventoryTask.objects.create(
-                    printer=printer, status="FAILED", error_message=f"Web parsing failed: {web_error}"
-                )
-                logger.error(f"Hybrid polling failed for {ip}: Web error - {web_error}")
-                return False, f"Web parsing failed: {web_error}"
+            # Если агент уже отдал все уровни тонера, браузер не нужен.
+            agent_device = snmp_data.get("CONTENT", {}).get("DEVICE", {})
+            rules = list(web_rules)
+            used_web = not services_cdm.covers_rules(printer, agent_device, rules)
+            if not used_web:
+                xml_path = snmp_xml_path
+                with open(xml_path, encoding="utf-8") as source:
+                    xml_content = source.read()
+            else:
+                web_success, web_results, web_error = execute_web_parsing(printer, rules)
+                if not web_success:
+                    InventoryTask.objects.create(
+                        printer=printer, status="FAILED", error_message=f"Web parsing failed: {web_error}"
+                    )
+                    logger.error(f"Hybrid polling failed for {ip}: Web error - {web_error}")
+                    return False, f"Web parsing failed: {web_error}"
 
-            # 3. Объединяем с проверкой консистентности
-            merge_success, merged_data, merge_error = _merge_snmp_web_data(snmp_data, web_results, ip)
-            if not merge_success:
-                InventoryTask.objects.create(
-                    printer=printer, status="FAILED", error_message=f"Data merge failed: {merge_error}"
-                )
-                logger.error(f"Hybrid polling failed for {ip}: {merge_error}")
-                return False, f"Data merge failed: {merge_error}"
+                # 3. Объединяем с проверкой консистентности
+                merge_success, merged_data, merge_error = _merge_snmp_web_data(snmp_data, web_results, ip)
+                if not merge_success:
+                    InventoryTask.objects.create(
+                        printer=printer, status="FAILED", error_message=f"Data merge failed: {merge_error}"
+                    )
+                    logger.error(f"Hybrid polling failed for {ip}: {merge_error}")
+                    return False, f"Data merge failed: {merge_error}"
 
-            # 4. Генерируем XML из объединённых данных
-            xml_content = _hybrid_data_to_xml(printer, merged_data)
+                # 4. Генерируем XML из объединённых данных
+                xml_content = _hybrid_data_to_xml(printer, merged_data)
 
-            # Сохраняем XML во временный файл
-            with tempfile.NamedTemporaryFile(mode="w", suffix=".xml", delete=False, encoding="utf-8") as f:
-                f.write(xml_content)
-                temp_xml_path = f.name
+                # Сохраняем XML во временный файл
+                with tempfile.NamedTemporaryFile(mode="w", suffix=".xml", delete=False, encoding="utf-8") as f:
+                    f.write(xml_content)
+                    temp_xml_path = f.name
 
-            xml_path = temp_xml_path
+                xml_path = temp_xml_path
 
             # Сохраняем XML экспорт для GLPI
             _save_xml_export(printer, xml_content)
@@ -1405,8 +1422,12 @@ def run_inventory_for_printer(
             logger.error(f"XML parse error for {ip}")
             return False, error_msg
 
+        device = data.get("CONTENT", {}).get("DEVICE", {})
+        if printer.polling_method == PollingMethod.SNMP:
+            agent_device = device
+
         # Проверка счётчиков
-        page_counters = data.get("CONTENT", {}).get("DEVICE", {}).get("PAGECOUNTERS", {})
+        page_counters = device.get("PAGECOUNTERS", {})
         if not page_counters or not any(
             page_counters.get(tag) for tag in ["TOTAL", "BW_A3", "BW_A4", "COLOR_A3", "COLOR_A4", "COLOR"]
         ):
@@ -1538,7 +1559,7 @@ def run_inventory_for_printer(
 
         # Извлечение счетчиков
         counters = extract_page_counters(data)
-        method = "WEB" if use_web_parsing else "SNMP"
+        method = "WEB" if used_web else "SNMP"
 
         # Сверка с общим счётчиком по PJL (режим pjl_mode у модели/производителя)
         pjl_total, reject_reason = None, ""
@@ -1557,6 +1578,10 @@ def run_inventory_for_printer(
             method,
             pjl_total=pjl_total,
             reject_reason=reject_reason,
+            confirmed_color=rule in ("SN_MAC", "SN_ONLY")
+            and bool(agent_device)
+            and services_cdm.is_hp(printer, agent_device.get("INFO"))
+            and bool(services_cdm.toner_fields(agent_device) - {"toner_black"}),
         )
 
     except Exception as e:
