@@ -40,15 +40,12 @@ jobs:
 
       - name: Verify patched agent inside image
         run: |
-          docker run --rm --entrypoint sh printer-inventory:latest -c '
+          docker run --rm --network none --entrypoint sh printer-inventory:latest -c '
             set -e
             glpi-agent --version
             test -x /usr/bin/glpi-netinventory
-            grep -q kmMediaCounterItem /usr/share/glpi-agent/lib/GLPI/Agent/SNMP/MibSupport/Kyocera.pm
-            grep -q xeroxColorA3Print  /usr/share/glpi-agent/lib/GLPI/Agent/SNMP/MibSupport/Xerox.pm
-            grep -q konicaA3Print      /usr/share/glpi-agent/lib/GLPI/Agent/SNMP/MibSupport/Konica.pm
-            grep -q canonBlackA3Print  /usr/share/glpi-agent/lib/GLPI/Agent/SNMP/MibSupport/Canon.pm
-            grep -q blackA3Print       /usr/share/glpi-agent/lib/GLPI/Agent/SNMP/MibSupport/HPNetPeripheral.pm
+            test -x /usr/bin/glpi-netdiscovery
+            python /opt/glpi-agent-patches/tests/check_xml.py
             echo "agent patches OK"
           '
 

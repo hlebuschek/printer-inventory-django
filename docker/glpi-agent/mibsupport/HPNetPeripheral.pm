@@ -8,6 +8,8 @@ use parent 'GLPI::Agent::SNMP::MibSupportTemplate';
 use GLPI::Agent::Tools;
 use GLPI::Agent::Tools::SNMP;
 
+use constant    priority => 9;
+
 # See HP-LASERJET-COMMON-MIB / JETDIRECT3-MIB
 use constant    hpPeripheral    => '.1.3.6.1.4.1.11.2.3.9' ; # hp.nm.system.net-peripheral
 use constant    hpOfficePrinter => '.1.3.6.1.4.1.29999' ;
@@ -30,19 +32,13 @@ use constant    totalEnginePageCount => statusPrtEngine . '.5.0' ;
 use constant    totalColorPageCount  => statusPrtEngine . '.7.0' ;
 use constant    duplexPageCount      => statusPrtEngine . '.22.0' ;
 
-# Page counter OIDs for A3 and A4
-use constant    blackA4Print     => hpDevice . '.4.1.8.5.1.26.0' ; # A4 black and white
-use constant    blackA3Print     => hpDevice . '.4.1.8.5.1.27.0' ; # A3 black and white
-
 # HP LaserJet Pro MFP / Marvel ASIC
 use constant    hpLaserjetProMFP => '.1.3.6.1.4.1.26696.1' ;
 
 my %counters = (
     TOTAL   => totalEnginePageCount,
     COLOR   => totalColorPageCount,
-    DUPLEX  => duplexPageCount,
-    BW_A4   => blackA4Print,
-    BW_A3   => blackA3Print
+    DUPLEX  => duplexPageCount
 );
 
 our $mibSupport = [
@@ -61,8 +57,16 @@ our $mibSupport = [
     {
         name        => "hp-laserjet-pro-mfp",
         sysobjectid => getRegexpOidMatch(hpLaserjetProMFP)
+    },
+    {
+        name        => "hp-peripheral-oid",
+        privateoid  => gdStatusId
     }
 ];
+
+sub getType {
+    return 'PRINTER';
+}
 
 sub getManufacturer {
     my ($self) = @_;
@@ -90,6 +94,12 @@ sub getFirmware {
         }
     }
 
+    # Then try to get serial if set in StatusId string
+    my $statusId = getCanonicalString($self->get(gdStatusId));
+    if ($statusId) {
+        first { /^FW:\s*(.*)$/ and $firmware = $1 } split(/\s*;\s*/, $statusId);
+    }
+
     return $firmware;
 }
 
@@ -102,7 +112,15 @@ sub getFirmwareDate {
 sub getSerial {
     my ($self) = @_;
 
-    return $self->get(serial_number);
+    my $sn = $self->get(serial_number);
+    return $sn if $sn;
+
+    # Then try to get serial if set in StatusId string
+    my $statusId = getCanonicalString($self->get(gdStatusId));
+    if ($statusId) {
+        first { /^SN:\s*(.*)$/ and $sn = $1 } split(/\s*;\s*/, $statusId);
+    }
+    return $sn;
 }
 
 sub getModel {
@@ -126,12 +144,26 @@ sub run {
     my $device = $self->device
         or return;
 
+    for my $pair ([BW_A3 => hpDevice . '.4.1.8.5.1.27.0'], [BW_A4 => hpDevice . '.4.1.8.5.1.26.0']) {
+        my ($tag, $oid) = @$pair;
+        my $value = $self->get($oid);
+        $device->{PAGECOUNTERS}->{$tag} = $value if defined($value) && $value =~ /\A[0-9]+\z/;
+    }
+
+
     # Update counters if still not found
     foreach my $counter (keys %counters) {
         next if $device->{PAGECOUNTERS} && $device->{PAGECOUNTERS}->{$counter};
         my $count = $self->get($counters{$counter})
             or next;
         $device->{PAGECOUNTERS}->{$counter} = getCanonicalConstant($count);
+    }
+    if ($device->{INFO} && !$device->{_hp_cdm_checked}++) {
+        eval {
+            require GLPI::Agent::SNMP::HpCDM;
+            GLPI::Agent::SNMP::HpCDM::enrich($device, getCanonicalString($self->get(gdStatusId)));
+        };
+        warn "HP CDM: $@" if $@ && $ENV{GLPI_HP_CDM_DEBUG};
     }
 }
 
@@ -157,4 +189,4 @@ GLPI::Agent::SNMP::MibSupport::HPNetPeripheral - Inventory module for HP Printer
 
 =head1 DESCRIPTION
 
-The module enhances HP printers devices support, including page counters for A3 and A4 formats for black and white printing.
+The module enhances HP printers devices support.
