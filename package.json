@@ -9,13 +9,13 @@
     "preview": "vite preview"
   },
   "dependencies": {
-    "vue": "^3.5.47",
-    "pinia": "^4.1.0",
+    "vue": "^3.5.48",
+    "pinia": "^4.1.1",
     "chart.js": "^4.6.3",
     "vue-chartjs": "^5.3.7"
   },
   "devDependencies": {
-    "@vitejs/plugin-vue": "^6.1.1",
-    "vite": "^8.4.4"
+    "@vitejs/plugin-vue": "^6.1.2",
+    "vite": "^8.4.5"
   }
 }
